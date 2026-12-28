@@ -1,15 +1,9 @@
 #include "dbt_aptx.h"
-#include "freeaptx.h"
+#include "aptx_dec.h"
 #include "dbt_pcm_snapshot.h"
-#ifdef DBT_APTX_SNAPSHOT
-extern uint32_t dbt_aptx_backend_snapshot_schema(void);
-#endif
 
-extern size_t dbt_aptx_backend_size(void);
-extern struct aptx_context *dbt_aptx_backend_init(void *memory,int hd);
-extern size_t dbt_aptx_backend_recover32(struct aptx_context *,const uint8_t *,size_t,uint8_t *,size_t *,uint8_t *,bool *,size_t *);
 typedef struct {
-    struct aptx_context *codec;uint32_t workspace_bytes,next_timestamp;bool clock_valid,recovering;uint8_t sync_run;
+    uint32_t workspace_bytes,next_timestamp;bool clock_valid,recovering;uint8_t sync_run;
     const uint8_t *batch;uint16_t batch_size,batch_offset;
 } aptx_state_t;
 static _Atomic uint32_t recovery_calls,recovery_consumed,recovery_discarded,recovery_completed,parity_rejects,recovery_active;
@@ -22,6 +16,8 @@ void dbt_aptx_quality_snapshot(dbt_aptx_quality_t *q){
     *q=(dbt_aptx_quality_t){atomic_load(&recovery_calls),atomic_load(&recovery_consumed),atomic_load(&recovery_discarded),
         atomic_load(&recovery_completed),atomic_load(&parity_rejects),atomic_load(&recovery_active)};
 }
+#define PCM_BYTES 1024u                      /* 128 stereo samples per call */
+#define SNAPSHOT_SCHEMA 2u                   /* layout of the decoder state in a snapshot */
 static uint32_t align8(uint32_t n){return (n+7u)&~7u;}
 static uint32_t le32(const uint8_t *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
 static unsigned le16(const uint8_t *p){return (unsigned)p[0]|((unsigned)p[1]<<8);}
@@ -48,8 +44,22 @@ uint8_t dbt_a2dp_aptx_validate(const dbt_avdtp_endpoint_t *endpoint,const dbt_av
     if(c[0] || c[1]!=0xff || le32(p+2)!=le32(c+2) || le16(p+6)!=le16(c+6) || (p[8]&c[8])!=p[8])return 0x29;
     return 0;
 }
-static uint8_t *workspace(aptx_state_t *s){return (uint8_t *)s+align8(sizeof(*s));}
-static uint8_t *pcm(aptx_state_t *s){return workspace(s)+s->workspace_bytes;}
+static aptx_dec_t *decoder(aptx_state_t *s){return (aptx_dec_t *)((uint8_t *)s+align8(sizeof(*s)));}
+static int32_t *pcm(aptx_state_t *s){return (int32_t *)((uint8_t *)decoder(s)+s->workspace_bytes);}
+
+/* At most one codeword of new input and eight output samples per call: output capacity cannot be mistaken for a parity failure.
+ * Synchronised after enough good codewords in a row to fill the filters. */
+#define RECOVERY_WORDS 23u
+static size_t recover(aptx_state_t *s,const uint8_t *input,size_t input_size,size_t quantum,size_t *written,bool *ready,size_t *discarded){
+    aptx_dec_t *d=decoder(s);bool synced;
+    if(input_size>quantum)input_size=quantum;
+    size_t used=aptx_dec_sync(d,input,input_size,pcm(s),32,written,&synced,discarded);
+    if(!synced || aptx_dec_lost(d))s->sync_run=0;
+    else if(*discarded)s->sync_run=RECOVERY_WORDS;
+    else if(s->sync_run<RECOVERY_WORDS)++s->sync_run;
+    *ready=s->sync_run>=RECOVERY_WORDS && !aptx_dec_pending(d) && !aptx_dec_lost(d);
+    return used;
+}
 static void close_decoder(dbt_codec_decoder_t *d){
 #ifdef DBT_APTX_SNAPSHOT
     dbt_pcm_snapshot_retire();
@@ -61,18 +71,16 @@ static dbt_result_t reset_decoder(dbt_codec_decoder_t *d){
     dbt_pcm_snapshot_retire();
     #endif
     s->recovering=s->recovering || s->clock_valid;s->sync_run=0;
-    aptx_reset(s->codec);s->clock_valid=false;s->batch=0;s->batch_size=s->batch_offset=0;
+    aptx_dec_reset(decoder(s));s->clock_valid=false;s->batch=0;s->batch_size=s->batch_offset=0;
     atomic_store(&recovery_active,s->recovering);return DBT_OK;
 }
 static dbt_result_t open_decoder(dbt_codec_decoder_t *d){
     dbt_codec_config_t c;
     if(dbt_aptx_configure(d->config.cie,d->config.cie_size,&c)!=DBT_OK || c.rate!=d->config.rate || c.channels!=d->config.channels ||
        c.samples!=d->config.samples || c.sample_bytes!=d->config.sample_bytes)return DBT_INVALID;
-    size_t required=dbt_aptx_backend_size();if(!required || required>UINT32_MAX-2048u)return DBT_INVALID;
-    uint32_t work=align8((uint32_t)required),bytes=align8(sizeof(aptx_state_t))+work+1024u;
+    uint32_t work=(uint32_t)aptx_dec_bytes(),bytes=align8(sizeof(aptx_state_t))+work+PCM_BYTES;
     aptx_state_t *s=(aptx_state_t *)dbt_codec_allocate(d,bytes);if(!s)return DBT_NO_SPACE;
-    *s=(aptx_state_t){0};d->state=s;s->workspace_bytes=work;s->codec=dbt_aptx_backend_init(workspace(s),hd(c.cie));
-    return s->codec?DBT_OK:DBT_INVALID;
+    *s=(aptx_state_t){0};d->state=s;s->workspace_bytes=work;aptx_dec_init(decoder(s),hd(c.cie));return DBT_OK;
 }
 static dbt_result_t batch_finish(aptx_state_t *s,dbt_result_t result){
     s->batch=0;s->batch_size=s->batch_offset=0;return result;
@@ -87,7 +95,7 @@ static dbt_result_t resume(dbt_codec_decoder_t *d,uint32_t now){
         size_t written=0,processed;bool recovering=s->recovering;
         if(recovering){
             bool ready=false;size_t discarded=0;
-            processed=dbt_aptx_backend_recover32(s->codec,s->batch+s->batch_offset,left,pcm(s),&written,&s->sync_run,&ready,&discarded);
+            processed=recover(s,s->batch+s->batch_offset,left,quantum,&written,&ready,&discarded);
             quality_add(&recovery_calls,1);quality_add(&recovery_consumed,(uint32_t)processed);
             quality_add(&recovery_discarded,(uint32_t)discarded);
             if(ready){s->recovering=false;atomic_store(&recovery_active,0);quality_add(&recovery_completed,1);}
@@ -95,14 +103,14 @@ static dbt_result_t resume(dbt_codec_decoder_t *d,uint32_t now){
 #ifdef DBT_APTX_SNAPSHOT
             bool capture=false;
             if(dbt_pcm_snapshot_wanted(hd(d->config.cie),now))
-                capture=dbt_pcm_snapshot_decode_begin(s->codec,dbt_aptx_backend_size(),dbt_aptx_backend_snapshot_schema(),s->batch+s->batch_offset,left,pcm(s),d->config.rate,now);
+                capture=dbt_pcm_snapshot_decode_begin(decoder(s),aptx_dec_bytes(),SNAPSHOT_SCHEMA,s->batch+s->batch_offset,left,(uint8_t *)pcm(s),d->config.rate,now);
 #endif
-            processed=aptx_decode32(s->codec,s->batch+s->batch_offset,left,pcm(s),1024,&written);
+            processed=aptx_dec_decode(decoder(s),s->batch+s->batch_offset,left,pcm(s),PCM_BYTES,&written);
 #ifdef DBT_APTX_SNAPSHOT
             if(capture)dbt_pcm_snapshot_decode_end(processed,written);
 #endif
         }
-        if(!processed || processed>left || (!recovering && processed%quantum) || written>1024 || written%8){
+        if(!processed || processed>left || (!recovering && processed%quantum) || written>PCM_BYTES || written%8){
             if(!recovering)quality_add(&parity_rejects,1);
             return batch_finish(s,DBT_INVALID);
         }
@@ -111,7 +119,7 @@ static dbt_result_t resume(dbt_codec_decoder_t *d,uint32_t now){
          * Its failed codeword already advanced predictor/sync state. Replaying
          * that codeword in a later resume can turn a short failure into static.
          * Let the worker report/drop/reset once, rather than silently retrying. */
-        if(!recovering && processed<left && written<=1024u-32u){quality_add(&parity_rejects,1);return batch_finish(s,DBT_INVALID);}
+        if(!recovering && processed<left && written<=PCM_BYTES-32u){quality_add(&parity_rejects,1);return batch_finish(s,DBT_INVALID);}
         s->batch_offset=(uint16_t)(s->batch_offset+processed);
         if(written){uint16_t frames=(uint16_t)(written/8u);dbt_result_t r=d->hooks.pcm(d->hooks.context,pcm(s),frames,&d->config,s->next_timestamp);
             if(r!=DBT_OK && r!=DBT_PENDING)return batch_finish(s,r);
