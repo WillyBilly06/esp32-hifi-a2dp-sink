@@ -244,71 +244,90 @@ static const opus_uint32 *const CELT_PVQ_U_ROW[15]={
 
 
 
-static void cwrsi(int _n,int _k,opus_uint32 _i,int *_y){
-  opus_uint32 p;
-  int         s;
-  int         k0;
-  celt_assert(_k>0);
-  celt_assert(_n>1);
-  while(_n>2){
-    opus_uint32 q;
-    /*Lots of pulses case:*/
-    if(_k>=_n){
-      const opus_uint32 *row;
-      row=CELT_PVQ_U_ROW[_n];
-      /*Are the pulses in this dimension negative?*/
-      p=row[_k+1];
-      s=-(_i>=p);
-      _i-=p&s;
-      /*Count how many pulses were placed in this dimension.*/
-      k0=_k;
-      q=row[_n];
-      if(q>_i){
-        celt_assert(p>q);
-        _k=_n;
-        do p=CELT_PVQ_U_ROW[--_k][_n];
-        while(p>_i);
-      }
-      else for(p=row[_k];p>_i;p=row[_k])_k--;
-      _i-=p;
-      *_y++=(k0-_k+s)^s;
+/* Decodes the codeword number `index` of n values with k pulses into y; returns the sum of the squares.
+ * n goes down by one per value, so the two table entries for "no pulse here" stay in the same two rows until a pulse is found. */
+static uint32_t cwrsi(int n, int k, opus_uint32 index, int32_t *y)
+{
+    uint32_t yy = 0, p, q;
+    while (n > 2) {
+        if (k >= n) {                                /* many pulses */
+            const opus_uint32 *const row = CELT_PVQ_U_ROW[n];
+            const int k0 = k;
+            int s, v;
+            p = row[k + 1];
+            s = -(index >= p);
+            index -= p & (uint32_t)s;
+            if (row[n] > index) {
+                k = n;
+                do p = CELT_PVQ_U_ROW[--k][n]; while (p > index);
+            } else {                                 /* largest k with row[k] <= index; row[n] is one */
+                int step;
+                while (k - 8 >= n && row[k - 8] > index) k -= 8;
+                for (step = 4; step; step >>= 1) if (k - step >= n && row[k - step] > index) k -= step;
+                p = row[k];
+                if (p > index) p = row[--k];
+            }
+            index -= p;
+            v = k0 - k;
+            yy += (uint32_t)(v * v);
+            *y++ = (v + s) ^ s;
+            n--;
+        } else {                                     /* many values */
+            const opus_uint32 *low = CELT_PVQ_U_ROW[k] + n, *high = CELT_PVQ_U_ROW[k + 1] + n;
+            for (;;) {
+                p = *low;
+                q = *high;
+                if (index < p || index >= q) break;
+                index -= p;
+                *y++ = 0;
+                low--; high--;
+                if (--n == 2 || k >= n) break;
+            }
+            if (n > 2 && k < n && (index < p || index >= q)) {
+                const int k0 = k;
+                int s, v;
+                s = -(index >= q);
+                index -= q & (uint32_t)s;
+                do p = CELT_PVQ_U_ROW[--k][n]; while (p > index);
+                index -= p;
+                v = k0 - k;
+                yy += (uint32_t)(v * v);
+                *y++ = (v + s) ^ s;
+                n--;
+            }
+        }
     }
-    /*Lots of dimensions case:*/
-    else{
-      /*Are there any pulses in this dimension at all?*/
-      p=CELT_PVQ_U_ROW[_k][_n];
-      q=CELT_PVQ_U_ROW[_k+1][_n];
-      if(p<=_i&&_i<q){
-        _i-=p;
-        *_y++=0;
-      }
-      else{
-        /*Are the pulses in this dimension negative?*/
-        s=-(_i>=q);
-        _i-=q&s;
-        /*Count how many pulses were placed in this dimension.*/
-        k0=_k;
-        do p=CELT_PVQ_U_ROW[--_k][_n];
-        while(p>_i);
-        _i-=p;
-        *_y++=(k0-_k+s)^s;
-      }
+    {                                                /* n == 2, n == 1 */
+        const int k0 = k;
+        int s, v;
+        p = 2 * (uint32_t)k + 1;
+        s = -(index >= p);
+        index -= p & (uint32_t)s;
+        k = (int)((index + 1) >> 1);
+        if (k) index -= 2 * (uint32_t)k - 1;
+        v = k0 - k;
+        yy += (uint32_t)(v * v + k * k);
+        *y++ = (v + s) ^ s;
+        s = -(int)index;
+        *y = (k + s) ^ s;
     }
-    _n--;
-  }
-  /*_n==2*/
-  p=2*_k+1;
-  s=-(_i>=p);
-  _i-=p&s;
-  k0=_k;
-  _k=(_i+1)>>1;
-  if(_k)_i-=2*_k-1;
-  *_y++=(k0-_k+s)^s;
-  /*_n==1*/
-  s=-(int)_i;
-  *_y=(_k+s)^s;
+    return yy;
 }
 
-void ssc_cwrs_decode_pulses(int *_y,int _n,int _k,ec_dec *_dec){
-  cwrsi(_n,_k,ec_dec_uint(_dec,CELT_PVQ_V(_n,_k)),_y);
+uint32_t ssc_cwrs_decode_pulses(int32_t *y, int n, int k, ec_dec *d)
+{
+    /* ec_dec_uint(V(n, k)); V(n, k) = U(n, k) + U(n, k + 1) */
+    const uint32_t top = CELT_PVQ_V(n, k) - 1;
+    const int bits = ssc_ilog32(top) - 8;
+    uint32_t i;
+    if (bits > 0) {
+        const unsigned ft = (top >> bits) + 1, s = ssc_ec_fs(d, ft);
+        ssc_ec_take(d, s, s + 1, ft);
+        i = s << bits | ec_dec_bits(d, (unsigned)bits);
+        if (i > top) { d->error = 1; i = top; }
+    } else {
+        i = ssc_ec_fs(d, top + 1);
+        ssc_ec_take(d, i, i + 1, top + 1);
+    }
+    return cwrsi(n, k, i, y);
 }

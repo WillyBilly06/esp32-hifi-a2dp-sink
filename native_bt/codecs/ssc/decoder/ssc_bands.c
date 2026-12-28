@@ -2,6 +2,7 @@
  * analysis of Samsung's SSC encoder; see docs/notes for the format notes. */
 #include "ssc_ec.h"
 #include "ssc_internal.h"
+#include "ssc_band_kernels.h"
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -85,22 +86,8 @@ static int ssc_bitexact_log2tan(int isin, int icos)
         - ssc_frac_mul16(icos, ssc_frac_mul16(icos, -2597) + 7932);
 }
 
-/* opus mathops.c isqrt32 */
-static unsigned ssc_isqrt32(uint32_t val)
-{
-   unsigned b, g;
-   int bshift;
-   g = 0;
-   bshift = (ssc_ilog(val) - 1) >> 1;
-   b = 1U << bshift;
-   do {
-      uint32_t t = (((uint32_t)g << 1) + b) << bshift;
-      if (t <= val) { g += b; val -= t; }
-      b >>= 1;
-      bshift--;
-   } while (bshift >= 0);
-   return g;
-}
+/* floor(sqrt(v)) for v < 2^18: the float result is correctly rounded and too far from the next integer to reach it */
+static unsigned ssc_isqrt(uint32_t v) { return (unsigned)sqrtf((float)(int32_t)v); }
 
 static int ssc_compute_qn(int N, int b, int offset, int pulse_cap, int stereo)
 {
@@ -149,41 +136,12 @@ static int ssc_qb_pulses2bits(const ssc_band_mode *m, int band, int LM, int puls
    return pulses == 0 ? 0 : cache[pulses] + 1;
 }
 
-/* ---------------------------------------------------------------------- */
-/* CWRS decode (opus SMALL_FOOTPRINT form: no 5 KB U table needed).        */
-/* Index mapping is identical to Samsung's table-based icwrs (verified on   */
-/* all reachable (N,K): 2340 random vectors, 0 mismatches).                 */
-/* ---------------------------------------------------------------------- */
-
-
-/* returns V(n,k); u[0..k+1] = U(n,0..k+1). n>=2, k>=1 */
-
-
-/* = decode side of ssc_encode_pulses: ec_dec_uint(V(N,K)) then CWRS */
-void ssc_cwrs_decode_pulses(int *y, int n, int k, ec_dec *ec); /* ssc_cwrs.c (table-based) */
-static void ssc_decode_pulses(int *y, int n, int k, ec_dec *ec)
-{
-   ssc_cwrs_decode_pulses(y, n, k, ec);
-}
+/* = decode side of ssc_encode_pulses: ec_dec_uint(V(N,K)) then CWRS. Returns the sum of the squares. */
+uint32_t ssc_cwrs_decode_pulses(int32_t *y, int n, int k, ec_dec *ec); /* ssc_cwrs.c (table-based) */
 
 /* ---------------------------------------------------------------------- */
 /* vq.c (float)                                                            */
 /* ---------------------------------------------------------------------- */
-static void ssc_exp_rotation1(float *X, int len, int stride, float c, float s)
-{
-   int i;
-   for (i = 0; i < len - stride; i++) {
-      float x1 = X[i], x2 = X[i + stride];
-      X[i + stride] = c * x2 + s * x1;
-      X[i]          = c * x1 - s * x2;
-   }
-   for (i = len - 2 * stride - 1; i >= 0; i--) {
-      float x1 = X[i], x2 = X[i + stride];
-      X[i + stride] = c * x2 + s * x1;
-      X[i]          = c * x1 - s * x2;
-   }
-}
-
 /* SPREAD_FACTOR @0x5ebc = {15,10,5} */
 static void ssc_exp_rotation(float *X, int len, int dir, int stride, int K, int spread)
 {
@@ -207,42 +165,36 @@ static void ssc_exp_rotation(float *X, int len, int dir, int stride, int K, int 
    for (i = 0; i < stride; i++) {
       if (dir < 0) {
          if (stride2)
-            ssc_exp_rotation1(X + i * len, len, stride2, s, c);
-         ssc_exp_rotation1(X + i * len, len, 1, c, s);
+            ssc_rotate(X + i * len, len, stride2, s, c);
+         ssc_rotate(X + i * len, len, 1, c, s);
       } else {
-         ssc_exp_rotation1(X + i * len, len, 1, c, -s);
+         ssc_rotate(X + i * len, len, 1, c, -s);
          if (stride2)
-            ssc_exp_rotation1(X + i * len, len, stride2, s, -c);
+            ssc_rotate(X + i * len, len, stride2, s, -c);
       }
    }
 }
 
-static unsigned ssc_extract_collapse_mask(const int *iy, int N, int B)
+static unsigned ssc_extract_collapse_mask(const int32_t *iy, int N0, int B)
 {
    unsigned mask = 0;
-   int i, j, N0;
-   if (B <= 1)
-      return 1;
-   N0 = N / B;
-   for (i = 0; i < B; i++)
-      for (j = 0; j < N0; j++)
-         mask |= (unsigned)(iy[i * N0 + j] != 0) << i;
+   int i, j;
+   for (i = 0; i < B; i++) {
+      int32_t any = 0;
+      for (j = 0; j < N0; j++) any |= *iy++;
+      mask |= (unsigned)(any != 0) << i;
+   }
    return mask;
 }
 
 static unsigned ssc_alg_unquant(float *X, int N, int K, int spread, int B, ec_dec *ec, float gain)
 {
-   int iy[SSC_MAX_BAND_N];
-   int i;
-   float Ryy = 0, g;
-   ssc_decode_pulses(iy, N, K, ec);
-   for (i = 0; i < N; i++)
-      Ryy += (float)iy[i] * (float)iy[i];
-   g = gain / sqrtf(Ryy);                    /* normalise_residual */
-   for (i = 0; i < N; i++)
-      X[i] = g * (float)iy[i];
+   int32_t *const iy = (int32_t *)X;         /* the pulses are replaced by their values in place */
+   const uint32_t Ryy = ssc_cwrs_decode_pulses(iy, N, K, ec);
+   const unsigned mask = B <= 1 ? 1 : ssc_extract_collapse_mask(iy, N / B, B);
+   ssc_pulses(X, N, gain / sqrtf((float)(int32_t)Ryy));      /* normalise_residual */
    ssc_exp_rotation(X, N, -1, B, K, spread);
-   return ssc_extract_collapse_mask(iy, N, B);
+   return mask;
 }
 
 static void ssc_renormalise_vector(float *X, int N, float gain)
@@ -316,27 +268,17 @@ static void ssc_interleave_hadamard(float *X, int N0, int stride, int hadamard)
 
 static void ssc_stereo_merge(float *X, float *Y, float mid, int N)
 {
-   int j;
-   float xp = 0, side = 0, El, Er, lgain, rgain;
-   for (j = 0; j < N; j++) {
-      xp += Y[j] * X[j];
-      side += Y[j] * Y[j];
-   }
-   xp *= mid;
+   float sum[2], xp, side, El, Er;
+   ssc_products(X, Y, N, sum);
+   xp = sum[0] * mid;
+   side = sum[1];
    El = mid * mid + side - 2 * xp;
    Er = mid * mid + side + 2 * xp;
    if (Er < 6e-4f || El < 6e-4f) {
-      for (j = 0; j < N; j++)
-         Y[j] = X[j];
+      memcpy(Y, X, (size_t)N * sizeof(float));
       return;
    }
-   lgain = 1.0f / sqrtf(El);
-   rgain = 1.0f / sqrtf(Er);
-   for (j = 0; j < N; j++) {
-      float l = mid * X[j], r = Y[j];
-      X[j] = lgain * (l - r);
-      Y[j] = rgain * (l + r);
-   }
+   ssc_merge(X, Y, N, mid, 1.0f / sqrtf(El), 1.0f / sqrtf(Er));
 }
 
 /* ---------------------------------------------------------------------- */
@@ -359,7 +301,7 @@ typedef struct {
 
 /* compute_theta, decode side. Identical to the encoder's inlined versions
  * (stereo: ssc_quant_all_bands; mono: FUN_00109460). */
-static void ssc_compute_theta(ssc_band_ctx *ctx, ssc_split_ctx *sctx, int N, int *b,
+static inline __attribute__((always_inline)) void ssc_compute_theta(ssc_band_ctx *ctx, ssc_split_ctx *sctx, int N, int *b,
       int B, int B0, int LM, int stereo, int *fill)
 {
    int qn, itheta = 0, delta, imid, iside, qalloc, pulse_cap, offset, inv = 0;
@@ -378,12 +320,12 @@ static void ssc_compute_theta(ssc_band_ctx *ctx, ssc_split_ctx *sctx, int N, int
       if (stereo && N > 2) {
          /* step pdf: p0=3 up to qn/2 */
          int p0 = 3, x, x0 = qn / 2, ft = p0 * (x0 + 1) + x0, fs;
-         fs = (int)ec_decode(ec, (unsigned)ft);
+         fs = (int)ssc_ec_fs(ec, (unsigned)ft);
          if (fs < (x0 + 1) * p0)
-            x = fs / p0;
+            x = (int)((unsigned)fs / 3u);
          else
             x = x0 + 1 + (fs - (x0 + 1) * p0);
-         ec_dec_update(ec, x <= x0 ? p0 * x : (x - 1 - x0) + (x0 + 1) * p0,
+         ssc_ec_take(ec, x <= x0 ? p0 * x : (x - 1 - x0) + (x0 + 1) * p0,
                            x <= x0 ? p0 * (x + 1) : (x - x0) + (x0 + 1) * p0, (unsigned)ft);
          itheta = x;
       } else if (B0 > 1 || stereo) {
@@ -392,19 +334,19 @@ static void ssc_compute_theta(ssc_band_ctx *ctx, ssc_split_ctx *sctx, int N, int
          /* triangular */
          int fs, fl, fm, ft;
          ft = ((qn >> 1) + 1) * ((qn >> 1) + 1);
-         fm = (int)ec_decode(ec, (unsigned)ft);
+         fm = (int)ssc_ec_fs(ec, (unsigned)ft);
          if (fm < ((qn >> 1) * ((qn >> 1) + 1) >> 1)) {
-            itheta = ((int)ssc_isqrt32(8 * (uint32_t)fm + 1) - 1) >> 1;
+            itheta = ((int)ssc_isqrt(8 * (uint32_t)fm + 1) - 1) >> 1;
             fs = itheta + 1;
             fl = itheta * (itheta + 1) >> 1;
          } else {
-            itheta = (2 * (qn + 1) - (int)ssc_isqrt32(8 * (uint32_t)(ft - fm - 1) + 1)) >> 1;
+            itheta = (2 * (qn + 1) - (int)ssc_isqrt(8 * (uint32_t)(ft - fm - 1) + 1)) >> 1;
             fs = qn + 1 - itheta;
             fl = ft - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1);
          }
-         ec_dec_update(ec, (unsigned)fl, (unsigned)(fl + fs), (unsigned)ft);
+         ssc_ec_take(ec, (unsigned)fl, (unsigned)(fl + fs), (unsigned)ft);
       }
-      itheta = (int32_t)itheta * 16384 / qn;
+      itheta = (int)((unsigned)itheta * 16384u / (unsigned)qn);
    } else if (stereo) {
       if (*b > 2 << SSC_BITRES && ctx->remaining_bits > 2 << SSC_BITRES)
          inv = ec_dec_bit_logp(ec, 2);
@@ -606,10 +548,7 @@ static unsigned ssc_quant_band(ssc_band_ctx *ctx, float *X, int N, int b, int B,
    B <<= recombine;
 
    if (lowband_out) {
-      int j;
-      float n = sqrtf((float)N0);
-      for (j = 0; j < N0; j++)
-         lowband_out[j] = n * X[j];
+      ssc_scale_to(lowband_out, X, N0, sqrtf((float)N0));
    }
    cm &= (1u << B) - 1;
    return cm;

@@ -75,16 +75,11 @@ void ssc_anti_collapse(const ssc_band_mode *m, float *X_, float *Y_, const unsig
 /* Synthesis (ssc_synth.c). */
 typedef struct { float r, i; } ssc_cpx;
 
-extern const ssc_cpx ssc_fft_tw[432];
-extern const ssc_cpx ssc_pre_long[432], ssc_post_long[432];
-extern const ssc_cpx ssc_pre_short[54], ssc_post_short[54];
-
 /* Per-frame scratch, shared by the band decoder and the synthesis (nothing in it survives a frame):
  *   band decode: ssc_qab_work (folding memory)                                       1584 floats
- *   long IMDCT : FFT input, then the DCT-IV output (the FFT output goes to the frame) 864 floats
- *   short IMDCT: 972 overlap-add accumulator + 3 x 108 per-block buffers            1296 floats
+ *   IMDCT      : FFT values, then 54 values for the next overlap                    918 floats
  * Between frames it is unused; ssc_output_buffer() lends it to the caller (SSC_OUTPUT_BYTES). */
-#define SSC_SYNTH_SCRATCH_FLOATS (864 + 108 + 3 * 108)
+#define SSC_SYNTH_SCRATCH_FLOATS (864 + 54)
 typedef union {
     ssc_qab_work qab;
     float synth[SSC_SYNTH_SCRATCH_FLOATS];
@@ -104,10 +99,9 @@ typedef struct {
 extern const float ssc_window[108];
 extern const float ssc_eMeans[25];
 
-void ssc_denormalise_bands(const short *eBands, const float *X, float *freq, const float *logE,
-                           int start, int end);
+void ssc_denormalise_bands(const short *eBands, float *x, const float *logE, int end);
 /* io: in = 864 MDCT coefficients, out = 864 time samples (before postfilter). scratch: SSC_SYNTH_SCRATCH_FLOATS. */
-void ssc_synthesis_frame(float *scratch, float *io, int shortBlocks, float *ola_mem);
+void ssc_synthesis_frame(float *scratch, float *io, int shortBlocks, float *ola_mem, const float *tables);
 void ssc_postfilter_init(ssc_postfilter_state *pf);
 float *ssc_postfilter_buffer(ssc_postfilter_state *pf);
 void ssc_postfilter_run(ssc_postfilter_state *pf, int pf_on, int T, int qg);

@@ -25,17 +25,7 @@ static int ec_read_byte(ec_dec *_this) {
 static int ec_read_byte_from_end(ec_dec *_this) {
     return _this->end_offs < _this->storage ? _this->buf[_this->storage - ++(_this->end_offs)] : 0;
 }
-static void ec_dec_normalize(ec_dec *_this) {
-    while (_this->rng <= EC_CODE_BOT) {
-        int sym;
-        _this->nbits_total += EC_SYM_BITS;
-        _this->rng <<= EC_SYM_BITS;
-        sym = _this->rem;
-        _this->rem = ec_read_byte(_this);
-        sym = (sym << EC_SYM_BITS | _this->rem) >> (EC_SYM_BITS - EC_CODE_EXTRA);
-        _this->val = ((_this->val << EC_SYM_BITS) + (EC_SYM_MAX & ~sym)) & (EC_CODE_TOP - 1);
-    }
-}
+#define ec_dec_normalize ssc_normalize
 /* _buf = frame + 4 (after the 4-byte SSC header), _storage = nbBytes (the full payload size; raw bits
    are read from its end). */
 void ec_dec_init(ec_dec *_this, unsigned char *_buf, opus_uint32 _storage) {

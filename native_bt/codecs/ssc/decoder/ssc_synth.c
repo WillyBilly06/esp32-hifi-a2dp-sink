@@ -2,6 +2,7 @@
  * analysis of Samsung's SSC encoder; see docs/notes for the format notes. */
 #include "ssc_tables.h"
 #include "ssc_internal.h"
+#include "ssc_synth_kernels.h"
 #include <math.h>
 #include <string.h>
 
@@ -59,23 +60,17 @@ const float ssc_eMeans[25] = {
 
 /* ================================================================================================
  * 1. denormalise_bands  (CELT 1.1 float denormalise_bands, M = 8)
- *    X      : unit-norm shape per band (output of PVQ/quant_all_bands), interleaved if shortBlocks
+ *    x      : in: unit-norm shape per band (output of PVQ/quant_all_bands), interleaved if shortBlocks
  *             (index j*8+b = frequency j of short block b, exactly CELT's layout; bands stay contiguous).
+ *             out: MDCT coefficients for one channel, N = 864, in 16-bit PCM units.
  *    logE   : decoded band log-energy in log2 units (coarse+fine), *without* eMeans.
- *    freq   : MDCT coefficients for one channel, N = 864, in 16-bit PCM units.
- *    Bins below eBands[start]*8 and from eBands[end]*8 to 863 are zeroed.
+ *    Bins from eBands[end]*8 on are zero already.
  * ============================================================================================== */
-void ssc_denormalise_bands(const short *eBands, const float *X, float *freq, const float *logE,
-                           int start, int end)
+void ssc_denormalise_bands(const short *eBands, float *x, const float *logE, int end)
 {
-   const int M = 1 << SSC_LM;
-   int i, j;
-   for (j = 0; j < M * eBands[start]; j++) freq[j] = 0.f;
-   for (i = start; i < end; i++) {
-      float g = ssc_exp2(logE[i] + ssc_eMeans[i]);   /* = bandE in 16-bit PCM units */
-      for (j = M * eBands[i]; j < M * eBands[i + 1]; j++) freq[j] = X[j] * g;
-   }
-   for (j = M * eBands[end]; j < SSC_N; j++) freq[j] = 0.f;
+   int i;
+   for (i = 0; i < end; i++)
+      ssc_scale(x + 8 * eBands[i], 8 * (eBands[i + 1] - eBands[i]), ssc_exp2(logE[i] + ssc_eMeans[i])); /* = bandE in 16-bit PCM units */
 }
 
 /* ================================================================================================
@@ -95,149 +90,46 @@ void ssc_denormalise_bands(const short *eBands, const float *X, float *freq, con
  * ============================================================================================== */
 
 
-static const int ssc_factors_432[] = {4, 108, 4, 27, 3, 9, 3, 3, 3, 1};  /* (radix, remaining) pairs */
-static const int ssc_factors_54[]  = {2, 27, 3, 9, 3, 3, 3, 1};
-
-/* Recursive mixed-radix decimation-in-time forward DFT with dedicated radix-2/3/4 butterflies
- * (same structure and conventions as kiss_fft in libopus). out[k] = sum_n in[n*in_stride] exp(-2 pi i n k / N).
- * tw is the 432-point table exp(-2 pi i k / 432); twstride = 432 / N_full. Twiddle indices never exceed 432,
- * so no modulo is needed. Recursion depth <= 5. */
-#define CMUL(o, a, b) do { float ar_ = (a).r, ai_ = (a).i; (o).r = ar_ * (b).r - ai_ * (b).i; \
-                           (o).i = ar_ * (b).i + ai_ * (b).r; } while (0)
-
-static void ssc_fft_work(ssc_cpx *out, const ssc_cpx *in, int fstride, int in_stride, const int *factors,
-                         const ssc_cpx *tw, int twstride)
-{
-   const int p = factors[0], m = factors[1];
-   const int step = fstride * twstride;
-   int k, q;
-   if (m == 1) {
-      for (q = 0; q < p; q++) out[q] = in[q * fstride * in_stride];
-   } else {
-      for (q = 0; q < p; q++)
-         ssc_fft_work(out + q * m, in + q * fstride * in_stride, fstride * p, in_stride, factors + 2, tw, twstride);
-   }
-   if (p == 4) {
-      ssc_cpx *F = out;
-      for (k = 0; k < m; k++, F++) {
-         ssc_cpx s0, s1, s2, s3, s4, s5;
-         CMUL(s0, F[m], tw[k * step]);
-         CMUL(s1, F[2 * m], tw[2 * k * step]);
-         CMUL(s2, F[3 * m], tw[3 * k * step]);
-         s5.r = F[0].r - s1.r; s5.i = F[0].i - s1.i;
-         F[0].r += s1.r; F[0].i += s1.i;
-         s3.r = s0.r + s2.r; s3.i = s0.i + s2.i;
-         s4.r = s0.r - s2.r; s4.i = s0.i - s2.i;
-         F[2 * m].r = F[0].r - s3.r; F[2 * m].i = F[0].i - s3.i;
-         F[0].r += s3.r; F[0].i += s3.i;
-         F[m].r = s5.r + s4.i; F[m].i = s5.i - s4.r;
-         F[3 * m].r = s5.r - s4.i; F[3 * m].i = s5.i + s4.r;
-      }
-   } else if (p == 3) {
-      const float epi3_i = tw[m * step].i; /* -sin(2 pi / 3) */
-      ssc_cpx *F = out;
-      for (k = 0; k < m; k++, F++) {
-         ssc_cpx s0, s1, s2, s3;
-         CMUL(s1, F[m], tw[k * step]);
-         CMUL(s2, F[2 * m], tw[2 * k * step]);
-         s3.r = s1.r + s2.r; s3.i = s1.i + s2.i;
-         s0.r = (s1.r - s2.r) * epi3_i; s0.i = (s1.i - s2.i) * epi3_i;
-         F[m].r = F[0].r - 0.5f * s3.r; F[m].i = F[0].i - 0.5f * s3.i;
-         F[0].r += s3.r; F[0].i += s3.i;
-         F[2 * m].r = F[m].r + s0.i; F[2 * m].i = F[m].i - s0.r;
-         F[m].r -= s0.i; F[m].i += s0.r;
-      }
-   } else { /* p == 2 */
-      ssc_cpx *F = out;
-      for (k = 0; k < m; k++, F++) {
-         ssc_cpx t;
-         CMUL(t, F[m], tw[k * step]);
-         F[m].r = F[0].r - t.r; F[m].i = F[0].i - t.i;
-         F[0].r += t.r; F[0].i += t.i;
-      }
-   }
-}
-
-/* DCT-IV core of one inverse MDCT block: u[j] = sum_k X[k] cos(pi/N2 (j+1/2)(k+1/2)), j < N2.
- * X: coefficients with stride (1 long, 8 short). a, b: N2/2 complex each, distinct from each other and from X
- * (b may be X itself once it is no longer needed: the FFT runs after the pre-twiddle has consumed X).
- * u (N2 floats) may alias a, which is dead after the FFT. */
-static void ssc_dct4(const float *X, int stride, int isShort, ssc_cpx *a, ssc_cpx *b, float *u)
-{
-   const int N2 = isShort ? SSC_SHORT_N : SSC_N;
-   const int N4 = N2 >> 1;
-   const ssc_cpx *pre = isShort ? ssc_pre_short : ssc_pre_long;
-   const ssc_cpx *post = isShort ? ssc_post_short : ssc_post_long;
-   int k;
-   for (k = 0; k < N4; k++) {
-      float re = X[(2 * k) * stride], im = X[(N2 - 1 - 2 * k) * stride];
-      a[k].r = re * pre[k].r - im * pre[k].i;
-      a[k].i = re * pre[k].i + im * pre[k].r;
-   }
-   if (isShort) ssc_fft_work(b, a, 1, 1, ssc_factors_54, ssc_fft_tw, 8);
-   else         ssc_fft_work(b, a, 1, 1, ssc_factors_432, ssc_fft_tw, 1);
-   for (k = 0; k < N4; k++) {
-      float zr = b[k].r * post[k].r - b[k].i * post[k].i;
-      float zi = b[k].r * post[k].i + b[k].i * post[k].r;
-      u[2 * k] = zr;
-      u[N2 - 1 - 2 * k] = -zi;
-   }
-}
-
-/* Unfolding DCT-IV -> windowed IMDCT samples. With Q = N2/2 and n = pad + m (pad = (N2-108)/2):
- *    v[m] = u[n+Q] (n < Q),  -u[3Q-1-n] (n < 3Q),  -u[n-3Q] (otherwise);   y[m] = v[m] * w[m],  m < N2+108
- * w = rising window over m < 108, 1 up to N2, falling window over the last 108.
- *  long  (N2 = 864, pad = 378): m in [0,54) u[810+m]; [54,918) -u[917-m]; [918,972) -u[m-918]
- *  short (N2 = 108, pad = 0):   m in [0,54) u[54+m];  [54,162) -u[161-m]; [162,216) -u[m-162]
- * The loops below are split at these points; each sample gets exactly the product v * w it got before
- * (w = 1 in the flat part, where v * 1 = v). */
-
-/* Short block: yo[0 .. 216). */
-static void ssc_unfold_short(const float *u, float *yo)
-{
-   int m;
-   for (m = 0; m < 54; m++)    yo[m] =  u[54 + m] * ssc_window[m];
-   for (m = 54; m < 108; m++)  yo[m] = -u[161 - m] * ssc_window[m];
-   for (m = 108; m < 162; m++) yo[m] = -u[161 - m] * ssc_window[215 - m];
-   for (m = 162; m < 216; m++) yo[m] = -u[m - 162] * ssc_window[215 - m];
-}
-
 /* Synthesis of one frame for one channel.
  *   scratch   : SSC_SYNTH_SCRATCH_FLOATS of per-frame scratch.
  *   io        : in: 864 coefficients (long block) or 8 interleaved short blocks (io[j*8+b]);
  *               out: 864 output samples (16-bit PCM units, before postfilter).
  *   ola_mem   : 108-sample overlap memory of this channel (zero at start).
- * Long and short frames can be mixed freely (same 108 overlap). */
-void ssc_synthesis_frame(float *scratch, float *io, int shortBlocks, float *ola_mem)
+ *   tables    : ssc_long_tables or a copy in RAM.
+ * Long and short frames can be mixed freely (same 108 overlap).
+ *
+ * With u = DCT-IV output, the window part unfolds to -u[N2+53-m] (m = 54 .. N2+53) and to a mirrored copy of its two ends. The last
+ * rotation of the FFT writes -u straight to these places: value j of -u belongs to sample N2+53-j, or to the tail (54 values, in the next
+ * block) if that is behind the end. ssc_overlap() then builds the first 108 samples and the next overlap from the two ends. */
+void ssc_synthesis_frame(float *scratch, float *io, int shortBlocks, float *ola_mem, const float *tables)
 {
-   int m, b;
+   float *const work = scratch, *const tail = scratch + SSC_N;
+   int b;
    if (!shortBlocks) {
-      /* pre-twiddle io -> scratch, FFT scratch -> io, post-twiddle io -> scratch (u), unfold u -> io + ola */
-      const float *u = scratch;
-      ssc_dct4(io, 1, 0, (ssc_cpx *)scratch, (ssc_cpx *)io, scratch);
-      for (m = 0; m < 54; m++)    io[m] =  u[810 + m] * ssc_window[m];
-      for (m = 54; m < 108; m++)  io[m] = -u[917 - m] * ssc_window[m];
-      for (m = 108; m < 864; m++) io[m] = -u[917 - m];
-      for (m = 0; m < SSC_OVERLAP; m++) io[m] += ola_mem[m];
-      for (m = 864; m < 918; m++) ola_mem[m - 864] = -u[917 - m] * ssc_window[971 - m];
-      for (m = 918; m < 972; m++) ola_mem[m - 864] = -u[m - 918] * ssc_window[971 - m];
-   } else {
-      /* y: overlap-add accumulator; per block: a, b (54 complex each), u (108); the block output blk
-       * (216) reuses a and b, which are dead by then. io is only read until the last block. */
-      float *y = scratch;
-      ssc_cpx *a = (ssc_cpx *)(scratch + SSC_N + SSC_OVERLAP);
-      ssc_cpx *bb = a + SSC_SHORT_N / 2;
-      float *u = (float *)(bb + SSC_SHORT_N / 2);
-      float *blk = (float *)a;
-      memset(y, 0, (SSC_N + SSC_OVERLAP) * sizeof(float));
-      for (b = 0; b < SSC_NB_SHORT; b++) {
-         ssc_dct4(io + b, SSC_NB_SHORT, 1, a, bb, u);
-         ssc_unfold_short(u, blk);
-         for (m = 0; m < 2 * SSC_SHORT_N; m++) y[b * SSC_SHORT_N + m] += blk[m];
+      /* Steps of the last pass: new sections where an output target or a quarter turn changes. */
+      static const struct { uint8_t from, count; void (*run)(const ssc_out_t *); } section[6] = {
+         {0, 27, ssc_fft_out_00}, {27, 9, ssc_fft_out_00}, {36, 18, ssc_fft_out_01},
+         {54, 18, ssc_fft_out_11}, {72, 9, ssc_fft_out_12}, {81, 27, ssc_fft_out_12}};
+      const float *const post = tables + 864 + 198;
+      ssc_fft_first(io, io + SSC_N - 1, work, tables, ssc_order_long, 48);
+      ssc_fft_long(work, tables + 864);
+      for (b = 0; b < 6; b++) {
+         const int k = section[b].from;
+         const ssc_out_t p = {work + 2 * k, work + 432 + 2 * k,
+                              io + 54 + 2 * k, io + 270 + 2 * k, b < 5 ? io + 702 + 2 * k : tail,
+                              b > 0 ? io + 917 - 2 * k : tail + 53, io + 485 - 2 * k, io + 269 - 2 * k,
+                              post + 2 * k, post + 432 + 2 * k, post + 8 * k, post + (16 * k) % 864, post + (24 * k) % 864, section[b].count};
+         section[b].run(&p);
       }
-      for (m = 0; m < SSC_OVERLAP; m++) y[m] += ola_mem[m];
-      memcpy(io, y, SSC_N * sizeof(float));
-      memcpy(ola_mem, y + SSC_N, SSC_OVERLAP * sizeof(float));
+      ssc_overlap(io, tail, ola_mem);
+   } else {
+      for (b = 0; b < SSC_NB_SHORT; b++)      /* reads all of io before the first block is written */
+         ssc_fft_first(io + b, io + b + 8 * (SSC_SHORT_N - 1), work + b * SSC_SHORT_N, ssc_short_tables, ssc_order_short, 6);
+      for (b = 0; b < SSC_NB_SHORT; b++) {
+         ssc_fft_short(work + b * SSC_SHORT_N, ssc_short_tables + 108);
+         ssc_short_out(work + b * SSC_SHORT_N, io + b * SSC_SHORT_N, tail);
+         ssc_overlap(io + b * SSC_SHORT_N, tail, ola_mem);
+      }
    }
 }
 
@@ -254,48 +146,17 @@ void ssc_synthesis_frame(float *scratch, float *io, int shortBlocks, float *ola_
  * ============================================================================================== */
 static const float ssc_pf_gains[3] = {0.3066406250f, 0.2170410156f, 0.1296386719f};
 
-static void ssc_comb_filter_const(float *y, const float *x, int T, int N, float g10, float g11, float g12)
+/* CELT 1.1 comb_filter in place, float, tapset 0 for both halves: 108 samples from the old to the new filter, then n samples of the new
+ * one. x must have SSC_PF_HIST valid samples before x[0]. */
+static void ssc_comb_filter(float *x, int T0, int T1, float g0, float g1, int n)
 {
-   float x0, x1, x2, x3, x4;
+   float g[6];
    int i;
-   x4 = x[-T - 2]; x3 = x[-T - 1]; x2 = x[-T]; x1 = x[-T + 1];
-   for (i = 0; i < N; i++) {
-      x0 = x[i - T + 2];
-      y[i] = x[i] + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4);
-      x4 = x3; x3 = x2; x2 = x1; x1 = x0;
-   }
+   if (g0 == 0.f && g1 == 0.f) return;
+   for (i = 0; i < 3; i++) { g[i] = g0 * ssc_pf_gains[i]; g[3 + i] = g1 * ssc_pf_gains[i]; }
+   ssc_comb_fade(x, T0, T1, g);
+   if (g1 != 0.f && n) ssc_comb(x + SSC_OVERLAP, T1, n, g + 3);
 }
-
-/* CELT 1.1 comb_filter, float, tapset 0 for both halves. y may equal x (decoder: in place).
- * x must have SSC_PF_HIST valid samples before x[0]. */
-void ssc_comb_filter(float *y, float *x, int T0, int T1, int N, float g0, float g1, int overlap)
-{
-   float g00, g01, g02, g10, g11, g12, x0, x1, x2, x3, x4;
-   int i;
-   if (g0 == 0.f && g1 == 0.f) {
-      if (x != y) memmove(y, x, N * sizeof(float));
-      return;
-   }
-   g00 = g0 * ssc_pf_gains[0]; g01 = g0 * ssc_pf_gains[1]; g02 = g0 * ssc_pf_gains[2];
-   g10 = g1 * ssc_pf_gains[0]; g11 = g1 * ssc_pf_gains[1]; g12 = g1 * ssc_pf_gains[2];
-   x1 = x[-T1 + 1]; x2 = x[-T1]; x3 = x[-T1 - 1]; x4 = x[-T1 - 2];
-   for (i = 0; i < overlap; i++) {
-      float f = ssc_window[i] * ssc_window[i];
-      x0 = x[i - T1 + 2];
-      y[i] = x[i]
-           + (1.f - f) * g00 * x[i - T0]
-           + (1.f - f) * g01 * (x[i - T0 + 1] + x[i - T0 - 1])
-           + (1.f - f) * g02 * (x[i - T0 + 2] + x[i - T0 - 2])
-           + f * g10 * x2 + f * g11 * (x1 + x3) + f * g12 * (x0 + x4);
-      x4 = x3; x3 = x2; x2 = x1; x1 = x0;
-   }
-   if (g1 == 0.f) {
-      if (x != y) memmove(y + overlap, x + overlap, (N - overlap) * sizeof(float));
-      return;
-   }
-   ssc_comb_filter_const(y + i, x + i, T1, N - i, g10, g11, g12);
-}
-
 
 void ssc_postfilter_init(ssc_postfilter_state *pf)
 {
@@ -317,12 +178,12 @@ void ssc_postfilter_run(ssc_postfilter_state *pf, int pf_on, int T, int qg)
    float g_new = pf_on ? 0.09375f * (float)(qg + 1) : 0.f;
    int T_old = pf->T_old < SSC_PF_MINPERIOD ? SSC_PF_MINPERIOD : pf->T_old;
    /* first 108 output samples belong to the previous encoder frame: steady old filter */
-   ssc_comb_filter(x, x, T_old, T_old, SSC_SHORT_N, pf->g_old, pf->g_old, SSC_OVERLAP);
+   ssc_comb_filter(x, T_old, T_old, pf->g_old, pf->g_old, 0);
    /* crossfade old -> new over output samples 108..215, then steady new filter */
-   ssc_comb_filter(x + SSC_SHORT_N, x + SSC_SHORT_N, T_old, T_new < SSC_PF_MINPERIOD ? SSC_PF_MINPERIOD : T_new,
-                   SSC_N - SSC_SHORT_N, pf->g_old, g_new, SSC_OVERLAP);
+   ssc_comb_filter(x + SSC_SHORT_N, T_old, T_new < SSC_PF_MINPERIOD ? SSC_PF_MINPERIOD : T_new, pf->g_old, g_new,
+                   SSC_N - SSC_SHORT_N - SSC_OVERLAP);
    /* keep the last 1026 samples as history; x itself is left intact (no overlap with the destination) */
-   memmove(pf->hist, pf->hist + SSC_N, SSC_PF_HIST * sizeof(float));
+   ssc_copy(pf->hist, pf->hist + SSC_N, SSC_PF_HIST);
    pf->T_old = T_new;
    pf->g_old = g_new;
 }

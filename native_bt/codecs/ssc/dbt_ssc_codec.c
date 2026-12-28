@@ -110,7 +110,7 @@ uint32_t dbt_ssc_packet_frames(const dbt_codec_config_t *config, const dbt_avdtp
 }
 
 /* Decoder memory goes through the worker's accounted allocator, so it only exists while an SSC stream is
- * open and is charged to the codec. The library allocates 3 blocks of at most ~8 KB (fragmented heap);
+ * open and is charged to the codec. The library allocates 4 blocks of at most ~8 KB (fragmented heap);
  * all of its tables are const and stay in flash. */
 static void *ssc_alloc(void *ctx, unsigned size) { return dbt_codec_allocate((dbt_codec_decoder_t *)ctx, size); }
 static void ssc_free(void *ctx, void *ptr) { dbt_codec_release((dbt_codec_decoder_t *)ctx, ptr); }

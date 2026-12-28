@@ -32,204 +32,204 @@ aptx_band:
     xor     a11, a3, a6
     addx2   a11, a11, a11
     addx4   a10, a11, a10
-    l32i    a11, a10, 4
-    l32i    a12, a10, 0
+    l32i    a11, a10, 0
+    l32i    a12, a10, 4
     movi    a13, 1
-    mulsh   a3, a4, a11
-    mull    a11, a4, a11
-    xor     a12, a12, a6
-    sub     a6, a12, a6
+    xor     a11, a11, a6
+    mulsh   a3, a4, a12
+    mull    a12, a4, a12
+    sub     a6, a11, a6
     add     a6, a6, a3
-    extui   a12, a6, 0, 1
-    slli    a3, a11, 1
-    movnez  a12, a13, a3
-    extui   a11, a11, 31, 1
-    and     a11, a12, a11
+    extui   a11, a6, 0, 1
+    slli    a3, a12, 1
+    movnez  a11, a13, a3
+    extui   a12, a12, 31, 1
+    and     a11, a11, a12
     add     a6, a6, a11
     min     a6, a6, a14
-    max     a6, a6, a15
     l32i    a11, a2, 0
-    l32i    a12, a2, 28
-    l32i    a13, a2, 12
-    mulsh   a3, a11, a6
+    max     a6, a6, a15
+    l32i    a12, a5, 4
+    mulsh   a13, a11, a6
     mull    a6, a11, a6
-    l32i    a11, a2, 20
-    ssai    19
-    src     a6, a3, a6
-    add     a12, a6, a12
-    neg     a3, a12
-    srai    a12, a12, 31
-    extui   a3, a3, 31, 1
-    or      a12, a12, a3
-    mull    a3, a12, a13
-    movi    a4, 1
-    mull    a8, a3, a11
-    slli    a4, a4, 20
-    neg     a8, a8
-    extui   a9, a8, 1, 1
-    add     a8, a8, a9
-    srai    a8, a8, 1
-    min     a8, a8, a4
-    neg     a4, a4
-    max     a4, a8, a4
-    srai    a4, a4, 4
-    slli    a4, a4, 8
-    l32i    a8, a2, 8
-    l32i    a9, a2, 16
-    addx2   a3, a3, a3
-    mull    a8, a12, a8
-    slli    a3, a3, 22
-    slli    a8, a8, 23
     l32i    a10, a10, 8
-    s32i    a13, a2, 8
-    slli    a13, a9, 1
-    slli    a9, a9, 8
-    sub     a13, a9, a13
-    add     a13, a13, a8
-    add     a13, a13, a4
-    movi    a4, 32620
-    slli    a8, a11, 8
-    sub     a11, a8, a11
-    add     a11, a11, a3
-    extui   a3, a13, 8, 1
-    add     a13, a13, a3
-    l32i    a3, a2, 4
-    addi    a13, a13, 127
-    srai    a13, a13, 8
-    mull    a3, a3, a4
-    movi    a4, 3
-    add     a10, a3, a10
-    extui   a3, a11, 8, 1
-    add     a11, a11, a3
-    slli    a3, a4, 20
-    movi    a4, 15
-    min     a13, a13, a3
-    neg     a3, a3
-    max     a13, a13, a3
-    extui   a3, a10, 15, 1
-    add     a10, a10, a3
-    l32i    a3, a2, 32
-    addi    a11, a11, 127
-    slli    a4, a4, 18
-    add     a3, a6, a3
-    sub     a4, a4, a13
-    srai    a11, a11, 8
-    min     a3, a3, a14
-    min     a11, a11, a4
-    max     a3, a3, a15
-    slli    a3, a3, 8
-    neg     a4, a4
-    max     a11, a11, a4
+    ssai    19
+    src     a6, a13, a6
+    movi    a11, 32620
+    l32i    a13, a2, 4
+    l32i    a3, a2, 28
     movi    a4, -1
-    addmi   a4, a4, 0x4000
-    add     a10, a10, a4
-    l32i    a4, a5, 4
+    mull    a11, a13, a11
+    add     a13, a6, a3
+    add     a10, a11, a10
+    extui   a11, a10, 15, 1
+    add     a10, a10, a11
+    srai    a11, a13, 31
+    neg     a13, a13
+    addmi   a3, a4, 0x4000
+    extui   a13, a13, 31, 1
+    add     a10, a10, a3
+    or      a11, a11, a13
+    l32i    a13, a2, 12
     srai    a10, a10, 15
-    l32i    a5, a5, 8
-    min     a10, a10, a4
-    l32i    a8, a2, 24
-    movi    a9, 0
-    max     a10, a10, a9
-    movi    a9, aptx_factors
-    sub     a4, a4, a10
-    srai    a4, a4, 8
-    s32i    a3, a2, 24
-    s32i    a11, a2, 20
+    min     a10, a10, a12
+    movi    a3, 0
+    mull    a4, a11, a13
+    max     a10, a10, a3
+    l32i    a3, a2, 8
+    movi    a8, aptx_factors
+    extui   a9, a10, 3, 5
+    mull    a3, a11, a3
+    addx4   a8, a9, a8
+    l32i    a9, a2, 20
     s32i    a10, a2, 4
-    extui   a10, a10, 3, 5
-    addx4   a10, a10, a9
-    mull    a9, a13, a8
-    mulsh   a8, a13, a8
-    srli    a9, a9, 1
-    l32i    a10, a10, 0
-    s32i    a13, a2, 16
-    mull    a13, a11, a3
-    mulsh   a11, a11, a3
-    srli    a13, a13, 1
-    add     a13, a9, a13
-    add     a11, a8, a11
-    l32i    a3, a2, 36
-    ssr     a4
-    srl     a10, a10
-    srli    a13, a13, 29
-    slli    a11, a11, 2
-    addi    a3, a3, -1
-    neg     a4, a6
-    add     a11, a11, a13
-    extui   a13, a4, 31, 1
-    movi    a4, 1
-    min     a11, a11, a14
-    srai    a8, a6, 31
-    or      a13, a8, a13
-    mov     a3, a3
-    movltz  a3, a5, a3
-    slli    a13, a13, 23
+    sub     a10, a12, a10
+    l32i    a12, a8, 0
+    mull    a8, a4, a9
+    srai    a10, a10, 8
+    neg     a8, a8
+    ssr     a10
+    srl     a10, a12
+    l32i    a12, a2, 16
     s32i    a10, a2, 0
-    max     a10, a11, a15
-    slli    a8, a6, 4
-    mov     a9, a5
-    s32i    a3, a2, 36
-    addx4   a3, a3, a7
-    addx4   a6, a5, a3
-    s32i    a8, a3, 0
-    movi    a11, 127
-    or      a12, a12, a4
-    s32i    a12, a2, 12
-    add     a5, a11, a13
+    extui   a10, a8, 1, 1
+    add     a10, a8, a10
+    srai    a10, a10, 1
+    movi    a8, 1
+    slli    a8, a8, 20
+    min     a10, a10, a8
+    neg     a8, a8
+    max     a10, a10, a8
+    s32i    a13, a2, 8
+    srai    a10, a10, 4
+    slli    a10, a10, 8
+    movi    a13, 1
+    or      a11, a11, a13
+    s32i    a11, a2, 12
+    slli    a11, a12, 8
+    slli    a12, a12, 1
+    sub     a11, a11, a12
+    slli    a12, a3, 23
+    add     a11, a11, a12
+    add     a10, a11, a10
+    extui   a11, a10, 8, 1
+    add     a10, a10, a11
+    addi    a10, a10, 127
+    srai    a10, a10, 8
+    movi    a11, 3
+    slli    a11, a11, 20
+    min     a10, a10, a11
+    slli    a12, a9, 8
+    neg     a11, a11
+    sub     a12, a12, a9
+    addx2   a13, a4, a4
+    max     a10, a10, a11
+    slli    a11, a13, 22
+    add     a11, a12, a11
+    extui   a12, a11, 8, 1
+    add     a11, a11, a12
+    addi    a11, a11, 127
+    movi    a12, 15
+    srai    a11, a11, 8
+    s32i    a10, a2, 16
+    slli    a12, a12, 18
+    sub     a12, a12, a10
+    l32i    a13, a2, 32
+    min     a11, a11, a12
+    neg     a12, a12
+    max     a11, a11, a12
+    add     a12, a6, a13
+    min     a12, a12, a14
+    max     a12, a12, a15
+    l32i    a13, a2, 24
+    slli    a12, a12, 8
+    s32i    a11, a2, 20
+    mulsh   a3, a10, a13
+    mulsh   a4, a11, a12
+    mull    a10, a10, a13
+    add     a13, a3, a4
+    mull    a11, a11, a12
+    srli    a10, a10, 1
+    s32i    a12, a2, 24
+    srli    a11, a11, 1
+    add     a10, a10, a11
+    slli    a11, a13, 2
+    srli    a10, a10, 29
+    add     a10, a11, a10
+    l32i    a11, a5, 8
+    l32i    a12, a2, 36
+    min     a10, a10, a14
+    max     a10, a10, a15
+    addi    a12, a12, -1
     s32i    a10, a1, 4
-    s32i    a8, a6, 4
-    sub     a4, a11, a13
+    mov     a10, a12
+    movltz  a10, a11, a12
+    addx4   a3, a10, a7
+    s32i    a10, a2, 36
+    slli    a8, a6, 4
+    s32i    a8, a3, 0
+    addx4   a10, a11, a3
+    srai    a12, a6, 31
+    neg     a6, a6
+    s32i    a8, a10, 4
+    extui   a6, a6, 31, 1
+    or      a6, a12, a6
+    slli    a6, a6, 23
+    movi    a10, 127
+    sub     a4, a10, a6
+    add     a5, a10, a6
+    mov     a9, a11
     l32i    a2, a1, 8
     movi    a6, 0
     movi    a7, 0
     movi    a11, 4
     blti    a9, 16, .Lband_last
     loop    a11, .Lband_a
-    l32i    a9, a2, 4
-    l32i    a10, a2, 0
-    l32i    a11, a3, 4
+    l32i    a9, a2, 0
+    l32i    a10, a3, 4
+    l32i    a11, a3, 8
     extui   a12, a9, 8, 1
     add     a12, a9, a12
-    add     a13, a12, a5
-    add     a12, a12, a4
-    extui   a14, a10, 8, 1
-    add     a14, a10, a14
-    add     a15, a14, a4
-    add     a14, a14, a5
-    movltz  a15, a14, a11
-    srai    a14, a15, 8
-    sub     a10, a10, a14
-    mulsh   a14, a10, a8
-    l32i    a15, a2, 8
-    add     a6, a6, a14
-    l32i    a14, a3, 8
-    mull    a8, a10, a8
-    s32i    a10, a2, 0
-    extui   a10, a15, 8, 1
-    add     a10, a15, a10
-    movltz  a12, a13, a14
-    add     a13, a10, a4
-    add     a10, a10, a5
-    srai    a12, a12, 8
+    add     a13, a12, a4
+    add     a12, a12, a5
+    l32i    a14, a2, 4
+    movltz  a13, a12, a10
+    srai    a12, a13, 8
+    extui   a13, a14, 8, 1
+    add     a13, a14, a13
+    add     a15, a13, a4
     sub     a9, a9, a12
-    mull    a12, a9, a11
-    mulsh   a11, a9, a11
-    s32i    a9, a2, 4
-    srli    a9, a8, 4
+    add     a12, a13, a5
+    l32i    a13, a2, 8
+    movltz  a15, a12, a11
+    mull    a12, a9, a8
+    mulsh   a8, a9, a8
+    srai    a15, a15, 8
+    sub     a14, a14, a15
+    extui   a15, a13, 8, 1
+    add     a15, a13, a15
+    s32i    a9, a2, 0
+    add     a9, a15, a4
+    add     a15, a15, a5
+    srli    a12, a12, 4
+    add     a6, a6, a8
     l32i    a8, a3, 12
-    add     a7, a7, a9
-    add     a6, a6, a11
-    movltz  a13, a10, a8
-    srai    a9, a13, 8
-    sub     a9, a15, a9
-    mulsh   a10, a9, a14
-    mull    a11, a9, a14
+    add     a7, a7, a12
+    mull    a12, a14, a10
+    movltz  a9, a15, a8
+    mulsh   a10, a14, a10
+    srai    a9, a9, 8
+    sub     a9, a13, a9
+    s32i    a14, a2, 4
+    srli    a12, a12, 4
     add     a6, a6, a10
-    srli    a10, a11, 4
+    add     a7, a7, a12
+    mull    a10, a9, a11
+    mulsh   a11, a9, a11
     s32i    a9, a2, 8
-    srli    a9, a12, 4
+    srli    a9, a10, 4
+    add     a6, a6, a11
     add     a7, a7, a9
-    add     a7, a7, a10
     addi    a2, a2, 12
     addi    a3, a3, 12
 .Lband_a:
@@ -244,51 +244,51 @@ aptx_band:
     addi    a9, a9, -12
     movnez  a11, a10, a9
     loop    a11, .Lband_b
-    l32i    a9, a2, 4
-    l32i    a10, a2, 0
-    l32i    a11, a3, 4
+    l32i    a9, a2, 0
+    l32i    a10, a3, 4
+    l32i    a11, a3, 8
     extui   a12, a9, 8, 1
     add     a12, a9, a12
-    add     a13, a12, a5
-    add     a12, a12, a4
-    extui   a14, a10, 8, 1
-    add     a14, a10, a14
-    add     a15, a14, a4
-    add     a14, a14, a5
-    movltz  a15, a14, a11
-    srai    a14, a15, 8
-    sub     a10, a10, a14
-    mulsh   a14, a10, a8
-    l32i    a15, a2, 8
-    add     a6, a6, a14
-    l32i    a14, a3, 8
-    mull    a8, a10, a8
-    s32i    a10, a2, 0
-    extui   a10, a15, 8, 1
-    add     a10, a15, a10
-    movltz  a12, a13, a14
-    add     a13, a10, a4
-    add     a10, a10, a5
-    srai    a12, a12, 8
+    add     a13, a12, a4
+    add     a12, a12, a5
+    l32i    a14, a2, 4
+    movltz  a13, a12, a10
+    srai    a12, a13, 8
+    extui   a13, a14, 8, 1
+    add     a13, a14, a13
+    add     a15, a13, a4
     sub     a9, a9, a12
-    mull    a12, a9, a11
-    mulsh   a11, a9, a11
-    s32i    a9, a2, 4
-    srli    a9, a8, 4
+    add     a12, a13, a5
+    l32i    a13, a2, 8
+    movltz  a15, a12, a11
+    mull    a12, a9, a8
+    mulsh   a8, a9, a8
+    srai    a15, a15, 8
+    sub     a14, a14, a15
+    extui   a15, a13, 8, 1
+    add     a15, a13, a15
+    s32i    a9, a2, 0
+    add     a9, a15, a4
+    add     a15, a15, a5
+    srli    a12, a12, 4
+    add     a6, a6, a8
     l32i    a8, a3, 12
-    add     a7, a7, a9
-    add     a6, a6, a11
-    movltz  a13, a10, a8
-    srai    a9, a13, 8
-    sub     a9, a15, a9
-    mulsh   a10, a9, a14
-    mull    a11, a9, a14
+    add     a7, a7, a12
+    mull    a12, a14, a10
+    movltz  a9, a15, a8
+    mulsh   a10, a14, a10
+    srai    a9, a9, 8
+    sub     a9, a13, a9
+    s32i    a14, a2, 4
+    srli    a12, a12, 4
     add     a6, a6, a10
-    srli    a10, a11, 4
+    add     a7, a7, a12
+    mull    a10, a9, a11
+    mulsh   a11, a9, a11
     s32i    a9, a2, 8
-    srli    a9, a12, 4
+    srli    a9, a10, 4
+    add     a6, a6, a11
     add     a7, a7, a9
-    add     a7, a7, a10
     addi    a2, a2, 12
     addi    a3, a3, 12
 .Lband_b:

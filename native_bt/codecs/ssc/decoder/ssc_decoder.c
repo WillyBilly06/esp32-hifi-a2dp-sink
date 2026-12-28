@@ -7,6 +7,7 @@
 
 #include "ssc_decoder.h"
 #include "ssc_internal.h"
+#include "ssc_synth_kernels.h"
 #include "ssc_tables.h"
 
 #define LM 3
@@ -34,8 +35,8 @@ static const unsigned char spread_icdf[4] = {25, 23, 2, 0};
 static const unsigned char trim_icdf[11] = {126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0};
 static const signed char tf_select_table_LM3[8] = {0, -2, 0, -3, 3, 0, 1, -1};
 
-/* The state is 3 blocks of ~8 KB (this struct, with the per-frame scratch) and ~7.4 KB (one postfilter
- * per channel), so it fits a fragmented heap (no PSRAM on the ESP32). Only the postfilter history, the
+/* The state is 4 blocks of at most ~8 KB (this struct, with the per-frame scratch, one postfilter per channel and
+ * the transform tables), so it fits a fragmented heap (no PSRAM on the ESP32). Only the postfilter history, the
  * MDCT overlap and the energies persist across frames; the band shapes and spectra are decoded straight
  * into the frame part of each channel's postfilter buffer, and every other temporary is in `scratch`. */
 struct ssc_decoder {
@@ -49,6 +50,7 @@ struct ssc_decoder {
     unsigned char collapse_masks[C * NB];
     int out_valid;               /* the frame part of pf[] holds a good decoded frame */
     ssc_postfilter_state *pf[C]; /* also holds each channel's band shapes, spectrum and output frame */
+    float *tables;               /* RAM copy of ssc_long_tables: from flash they compete with the code for the cache */
     ssc_alloc_fn alloc;
     ssc_free_fn release;
     void *alloc_ctx;
@@ -80,7 +82,7 @@ int ssc_parse_frame_info(const uint8_t *f, int len, ssc_frame_info *h) {
 }
 
 int ssc_decoder_size(void) {
-    return (int)(sizeof(ssc_decoder) + C * sizeof(ssc_postfilter_state));
+    return (int)(sizeof(ssc_decoder) + C * sizeof(ssc_postfilter_state) + sizeof ssc_long_tables);
 }
 
 void ssc_decoder_reset(ssc_decoder *st) {
@@ -108,6 +110,7 @@ void ssc_decoder_destroy(ssc_decoder *st) {
     if (!st) return;
     for (c = 0; c < C; c++)
         if (st->pf[c]) st->release(st->alloc_ctx, st->pf[c]);
+    if (st->tables) st->release(st->alloc_ctx, st->tables);
     st->release(st->alloc_ctx, st);
 }
 
@@ -128,10 +131,12 @@ ssc_decoder *ssc_decoder_create_with_allocator(int sample_rate, ssc_alloc_fn all
         st->pf[c] = (ssc_postfilter_state *)alloc(ctx, sizeof(ssc_postfilter_state));
         ok = ok && st->pf[c];
     }
-    if (!ok) {
+    st->tables = (float *)alloc(ctx, sizeof ssc_long_tables);
+    if (!ok || !st->tables) {
         ssc_decoder_destroy(st);
         return NULL;
     }
+    memcpy(st->tables, ssc_long_tables, sizeof ssc_long_tables);
     st->is96k = sample_rate == 96000;
     st->am = st->is96k ? &ssc_alloc_mode_96k : &ssc_alloc_mode_44k;
     st->bm.eBands = st->am->eBands;
@@ -298,9 +303,9 @@ static int decode_frame(ssc_decoder *st, const uint8_t *frame, int len) {
         if (silence)
             memset(freq, 0, sizeof(float) * N);
         else
-            ssc_denormalise_bands(eBands, freq, freq, logE + c * NB, 0, end);
+            ssc_denormalise_bands(eBands, freq, logE + c * NB, end);
         PROF(5); /* denormalise */
-        ssc_synthesis_frame(st->scratch.synth, freq, shortBlocks, st->ola[c]);
+        ssc_synthesis_frame(st->scratch.synth, freq, shortBlocks, st->ola[c], st->tables);
         PROF(6); /* IMDCT + overlap-add */
         ssc_postfilter_run(st->pf[c], pf_on, pf_T, pf_qg);
         PROF(7); /* postfilter */
@@ -345,38 +350,6 @@ int ssc_frame_bytes(const uint8_t *frame, int avail, int sample_rate) {
     return base - 1 + 4;
 }
 
-/* lrintf() in the default rounding mode (nearest, ties to even) for |v| < 2^22, without a libm call (lrintf
- * is a library call on the ESP32). Adding 1.5 * 2^23 rounds v to an integer in the low mantissa bits. */
-static inline int32_t rint_small(float v) {
-    union { float f; uint32_t u; } t;
-    t.f = v + 12582912.f;
-    return (int32_t)(t.u - 0x4B400000u);
-}
-
-/* Same as lrintf() for |v| < 2^31. At or above 2^22 a float is a multiple of 0.5, so truncation plus a
- * ties-to-even fix-up is exact. */
-static inline int32_t rint_s32(float v) {
-    int32_t i;
-    float f;
-    if (v < 4194304.f && v > -4194304.f) return rint_small(v);
-    i = (int32_t)v;
-    f = v - (float)i; /* exact: 0 or +-0.5 */
-    if (f == 0.5f) i += i & 1;
-    else if (f == -0.5f) i -= i & 1;
-    return i;
-}
-
-static int16_t to_s16(float v) {
-    if (v > 32767.f) return 32767;
-    if (v < -32768.f) return -32768;
-    return (int16_t)rint_small(v);
-}
-
-static int32_t to_s32(float x) {
-    float v = x * 65536.f;
-    return v >= 2147483520.f ? INT32_MAX : v <= -2147483648.f ? INT32_MIN : rint_s32(v);
-}
-
 int ssc_decode_frame(ssc_decoder *st, const uint8_t *frame, int len) {
     int ret = decode_frame(st, frame, len);
     return ret < 0 ? ret : N;
@@ -384,12 +357,11 @@ int ssc_decode_frame(ssc_decoder *st, const uint8_t *frame, int len) {
 
 void *ssc_output_buffer(ssc_decoder *st) { return &st->scratch; }
 
-/* Shared range check: 0 <= offset, 0 <= count, offset + count <= 864. */
-static int read_range(int offset, int count) { return offset >= 0 && count >= 0 && count <= N - offset; }
+/* Shared range check: 0 <= offset, 0 <= count, offset + count <= 864; pairs of samples. */
+static int read_range(int offset, int count) { return offset >= 0 && count >= 0 && count <= N - offset && !(count & 1); }
 
 int ssc_read_s16(ssc_decoder *st, int offset, int count, int16_t *pcm) {
     const float *l, *r;
-    int i;
     if (!read_range(offset, count)) return -1;
     l = ssc_postfilter_buffer(st->pf[0]) + offset;
     r = ssc_postfilter_buffer(st->pf[1]) + offset;
@@ -397,16 +369,12 @@ int ssc_read_s16(ssc_decoder *st, int offset, int count, int16_t *pcm) {
         memset(pcm, 0, sizeof(int16_t) * 2 * (size_t)count);
         return count;
     }
-    for (i = 0; i < count; i++) {
-        pcm[2 * i] = to_s16(l[i]);
-        pcm[2 * i + 1] = to_s16(r[i]);
-    }
+    ssc_out_s16(l, r, pcm, count);
     return count;
 }
 
 int ssc_read_s32(ssc_decoder *st, int offset, int count, int32_t *pcm) {
     const float *l, *r;
-    int i;
     if (!read_range(offset, count)) return -1;
     l = ssc_postfilter_buffer(st->pf[0]) + offset;
     r = ssc_postfilter_buffer(st->pf[1]) + offset;
@@ -414,10 +382,7 @@ int ssc_read_s32(ssc_decoder *st, int offset, int count, int32_t *pcm) {
         memset(pcm, 0, sizeof(int32_t) * 2 * (size_t)count);
         return count;
     }
-    for (i = 0; i < count; i++) {
-        pcm[2 * i] = to_s32(l[i]);
-        pcm[2 * i + 1] = to_s32(r[i]);
-    }
+    ssc_out_s32(l, r, pcm, count);
     return count;
 }
 

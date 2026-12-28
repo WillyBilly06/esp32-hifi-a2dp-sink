@@ -57,21 +57,35 @@ void ec_dec_init(ec_dec *d, unsigned char *buf, opus_uint32 storage);
 
 static inline int ec_tell(ec_dec *d) { return d->nbits_total - ssc_ilog32(d->rng); }
 
-/* opus 1.1 ec_tell_frac (identical in SSC): bits used, in 1/8 bit. */
+/* opus ec_tell_frac: bits used, in 1/8 bit. Same values as the three squaring steps of opus 1.1 (a table of the 8 limits). */
 static inline opus_uint32 ec_tell_frac(ec_dec *d) {
-    opus_uint32 nbits, r;
-    int l, i;
-    nbits = (opus_uint32)d->nbits_total << 3;
-    l = ssc_ilog32(d->rng);
-    r = d->rng >> (l - 16);
-    for (i = 3; i-- > 0;) {
-        int b;
-        r = r * r >> 15;
-        b = (int)(r >> 16);
-        l = l << 1 | b;
-        r >>= b;
+    static const uint32_t limit[8] = {35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535};
+    const int l = ssc_ilog32(d->rng);
+    const uint32_t r = d->rng >> (l - 16);
+    uint32_t b = (r >> 12) - 8;
+    b += r > limit[b];
+    return ((opus_uint32)d->nbits_total << 3) - (((uint32_t)l << 3) + b);
+}
+
+/* Inline forms of the most frequent operations (same results as the functions below). */
+static inline void ssc_normalize(ec_dec *d) {
+    while (d->rng <= 0x8000u) {
+        const int last = d->rem, next = d->offs < d->storage ? d->buf[d->offs++] : 0;
+        d->rem = next;
+        d->nbits_total += 8;
+        d->rng <<= 8;
+        d->val = ((d->val << 8) + (255u & ~(uint32_t)((last << 8 | next) >> 1))) & 0x7fffffu;
     }
-    return nbits - l;
+}
+static inline unsigned ssc_ec_fs(ec_dec *d, unsigned ft) {
+    const uint32_t ext = d->ext = d->rng / ft, s = d->val / ext + 1;
+    return ft - (s < ft ? s : ft);
+}
+static inline void ssc_ec_take(ec_dec *d, unsigned fl, unsigned fh, unsigned ft) {
+    const uint32_t s = d->ext * (ft - fh);
+    d->val -= s;
+    d->rng = fl > 0 ? d->ext * (fh - fl) : d->rng - s;
+    ssc_normalize(d);
 }
 unsigned ec_decode(ec_dec *d, unsigned ft);
 unsigned ec_decode_bin(ec_dec *d, unsigned bits);
