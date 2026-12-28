@@ -19,6 +19,8 @@ Bluetooth host stack and decoders for LDAC, LHDC V5 (up to 192 kHz / 24-bit / 10
 
 ---
 
+> **Branch `dsp`:** with deep bass and loudness (`native_bt/pure_sink/main/sound.c`). The [other versions](#four-versions) are in their own branches.
+
 ## Highlights
 
 | | |

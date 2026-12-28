@@ -2,7 +2,7 @@
 
 A minimal Bluetooth Classic A2DP speaker for the original ESP32 (4 MB flash, no
 PSRAM, PCM5102A DAC) built on the in-house `native_bt` host stack. It only
-plays audio: there is no DSP, sound effects, diagnostics or JSON output. The branches `one-core`, `dsp` and `dsp-one-core`
+plays audio: there are no sound effects, diagnostics or JSON output. The branches `one-core`, `dsp` and `dsp-one-core`
 hold the other three versions (see the main README).
 
 ## Architecture
@@ -76,6 +76,7 @@ phone ──BR/EDR──> ESP32 controller (VHCI, core 1)
 | `main/a2dp_sink.c` | Endpoints, validators and codec ops, codec worker, decoder task, codec logging, credit policy, delay reports |
 | `main/sink_avrcp.c` | AVRCP controller/target: keys, absolute volume, metadata |
 | `main/audio_out.c` | Output into the I2S DMA buffers, volume, buffering, clock tuning |
+| `main/sound.c`, `main/sound_lx6.S` | Deep bass and loudness, a sound stage of `audio_out` |
 | `main/button.c` | GPIO0 short/long press |
 
 
