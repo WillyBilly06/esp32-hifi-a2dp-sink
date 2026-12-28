@@ -31,7 +31,8 @@
 #define DELAY_REPORT_PERIOD_MS 1000u /* as the original firmware; sources may wait for the first one */
 #define INFO_LOG_SPACING_MS 1000u
 #define PCM_STALL_MS 1000u /* the decoder waits while the start buffer fills up: far longer than audio_out lets that take */
-#define WORDS_MOST 40960u /* 300 ms of LHDC at 1000 kbps */
+#define WORDS_MOST 47104u /* 350 ms of LHDC at 1000 kbps */
+#define DECODE_STEPS 12u /* frames and chunks in a row before the task looks around: LDAC and SBC have 340 to 750 small frames a second */
 #define PCM_CHUNK_FRAMES 480u /* one DMA buffer of the output */
 
 static const char *TAG = "a2dp";
@@ -412,7 +413,7 @@ static void decode_loop(void *unused) {
     uint32_t seen_faults = 0;
     for (;;) {
         int64_t began = esp_timer_get_time();
-        (void)dbt_codec_worker_step(&worker, now_ms(), 2);
+        (void)dbt_codec_worker_step(&worker, now_ms(), DECODE_STEPS);
         atomic_fetch_add_explicit(&decode_busy_us, (uint32_t)(esp_timer_get_time() - began), memory_order_relaxed);
         uint32_t faults = atomic_load_explicit(&worker.faults, memory_order_acquire);
         if (faults != seen_faults) {
@@ -597,7 +598,7 @@ uint32_t a2dp_sink_wait_ms(uint32_t now) {
 
 /* Credit policy from probe_audio.c: while streaming, never let more ACL
  * packets in than free encoded slots (minus one for a partial PDU). */
-uint16_t a2dp_sink_rx_credit_window(void) { return 5u; }
+uint16_t a2dp_sink_rx_credit_window(void) { return DBT_QUEUE_BYTES > 8192u ? 12u : 5u; }
 uint16_t a2dp_sink_rx_credit_limit(void *context, const dbt_link_t *link, uint16_t pending, uint16_t window) {
     (void)context;
     if (!pending) return 0;

@@ -67,8 +67,8 @@ static _Atomic bool attention = true;
 /* Handling a packet is cheap, getting there is not: all of that code has to come from flash first. So while music plays, audio packets
  * only gather in the receive queue. The owner is woken for every BATCH_PACKETS of them and looks by itself every BATCH_MS; all other
  * packets wake it at once. BATCH_PACKETS stays below the number the controller may send ahead (a2dp_sink_rx_credit_window). */
-#define BATCH_PACKETS 4u
-#define BATCH_MS 20u
+#define BATCH_PACKETS (DBT_QUEUE_BYTES > 8192u ? 8u : 4u)
+#define BATCH_MS (BATCH_PACKETS * 5u) /* a packet of LHDC at 1000 kbps lasts 5 ms */
 #define BATCH_MIN_BYTES 200u /* no signaling packet is this long */
 static _Atomic bool batching, credits_in_flight;
 static struct {
@@ -410,15 +410,22 @@ void app_main(void) {
     uint32_t window_until = 0, key_release_at = 0, restart_at = 0, next_heap_log = now_ms() + HEAP_LOG_IDLE_MS;
 
     uint32_t full_at = 0;
+    bool quiet = false; /* nothing is due and nothing waits to be sent: a wakeup only has to bring in packets */
     for (;;) {
         uint32_t now = now_ms();
-        dbt_runtime_poll(&runtime, now, 8, 8);
+        if (quiet) dbt_runtime_poll_receive(&runtime, now, 12);
+        else dbt_runtime_poll(&runtime, now, 8, 8);
         if (!atomic_load_explicit(&attention, memory_order_acquire) && !due(now, full_at)) {
-            if (dbt_runtime_wait_ms(&runtime, now) == 0) continue;
+            quiet = dbt_runtime_wait_ms(&runtime, now) != 0;
+            if (!quiet) continue;
             uint32_t rest = until(now, full_at);
             if (rest > BATCH_MS && atomic_load_explicit(&batching, memory_order_relaxed)) rest = BATCH_MS;
             TickType_t nap = pdMS_TO_TICKS(rest);
             (void)ulTaskNotifyTake(pdTRUE, nap ? nap : 1);
+            continue;
+        }
+        if (quiet) { /* more than audio, or time for it: with a complete poll first */
+            quiet = false;
             continue;
         }
         atomic_store_explicit(&attention, false, memory_order_release);
@@ -568,6 +575,7 @@ void app_main(void) {
         atomic_store_explicit(&batching, streaming, memory_order_release);
         if (!streaming) atomic_store_explicit(&attention, true, memory_order_relaxed); /* no audio: every wakeup counts */
         else if (wait > BATCH_MS) wait = BATCH_MS;
+        quiet = streaming;
         TickType_t ticks = portMAX_DELAY;
         if (wait != UINT32_MAX) {
             ticks = pdMS_TO_TICKS(wait);

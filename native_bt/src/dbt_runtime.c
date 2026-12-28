@@ -549,6 +549,16 @@ void dbt_runtime_poll_checkpoint(dbt_runtime_t *runtime,uint32_t now_ms,uint16_t
 void dbt_runtime_poll(dbt_runtime_t *runtime,uint32_t now_ms,uint16_t rx_budget,uint16_t tx_budget){
     dbt_runtime_poll_checkpoint(runtime,now_ms,rx_budget,tx_budget,NULL,NULL);
 }
+void dbt_runtime_poll_receive(dbt_runtime_t *runtime,uint32_t now_ms,uint16_t rx_budget){
+    if(!runtime || runtime->in_poll || runtime->host.in_poll || runtime->host.in_callback || runtime->channels.in_callback)return;
+    if(!runtime->ready || runtime->host.state==DBT_HOST_FAILED){dbt_runtime_poll(runtime,now_ms,rx_budget,0);return;}
+    runtime->in_poll=true;runtime->now_ms=runtime->channels.now_ms=now_ms;
+    if(dbt_host_poll(&runtime->host,now_ms,rx_budget) && runtime->host.state!=DBT_HOST_FAILED && runtime->hooks.rx_checkpoint)
+        runtime->hooks.rx_checkpoint(runtime->hooks.context);
+    dbt_rx_flow_poll(&runtime->rx_flow,now_ms);
+    if(runtime->host.state==DBT_HOST_FAILED)finalize_abort(runtime);
+    runtime->in_poll=false;
+}
 uint32_t dbt_runtime_wait_ms(const dbt_runtime_t *runtime, uint32_t now_ms) {
     if (!runtime) return UINT32_MAX;
     if(runtime->host.state==DBT_HOST_FAILED && !runtime->cleared)return 0;
