@@ -30,6 +30,7 @@
 #define A2DP_MEDIA_SLOTS 16u /* encoded jitter reserve; see queue_policy */
 #define DELAY_REPORT_PERIOD_MS 1000u /* as the original firmware; sources may wait for the first one */
 #define INFO_LOG_SPACING_MS 1000u
+#define PCM_CHUNK_FRAMES 1024u /* a whole frame of every codec: one pass of the decoder task per frame */
 
 static const char *TAG = "a2dp";
 
@@ -256,7 +257,7 @@ static void wake_owner(void *context) {
     (void)context;
     xTaskNotifyGive(owner);
 }
-/* Decoder task: copy one <=256-frame chunk into the ring or report BUSY. */
+/* Decoder task: copy one chunk (at most PCM_CHUNK_FRAMES frames) into the ring or report BUSY. */
 static dbt_result_t pcm(void *context, const void *samples, uint16_t frames, const dbt_codec_config_t *config,
                         uint32_t timestamp) {
     (void)context;
@@ -399,7 +400,8 @@ dbt_result_t a2dp_sink_init(dbt_runtime_t *runtime, TaskHandle_t host_owner) {
     hooks.wake_worker = wake_worker;
     hooks.wake_owner = wake_owner;
     hooks.stream = stream;
-    hooks.deferred_pcm = true; /* copy <=256-frame chunks; BUSY = back-pressure */
+    hooks.deferred_pcm = true; /* copied chunk by chunk; BUSY = back-pressure */
+    hooks.pcm_chunk_frames = PCM_CHUNK_FRAMES;
     hooks.queue_policy = queue_policy;
     dbt_result_t result = dbt_codec_worker_init(&worker, hooks, A2DP_RX_MTU, A2DP_MEDIA_SLOTS);
     if (result != DBT_OK) return result;

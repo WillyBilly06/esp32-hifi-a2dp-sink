@@ -81,7 +81,8 @@ static uint8_t applied_channels, applied_sample_bytes, applied_store_bytes;
 /* Encoded audio queued ahead of the decoder, in output frames (A2DP layer). */
 static uint32_t (*encoded_probe)(void);
 
-static _Atomic bool producer_blocked, writer_waiting;
+static _Atomic uint32_t producer_needs; /* frames of room the blocked producer waits for, 0 = not blocked */
+static _Atomic bool writer_waiting;
 static TaskHandle_t writer_task_handle, producer_task;
 static _Atomic int32_t gain_q16 = 65536;
 static _Atomic uint32_t volume_now = 127;
@@ -108,9 +109,15 @@ static int32_t out_buffer[(CHUNK_FRAMES + 1u) * 2u];
 static _Atomic uint32_t stat_underruns, stat_dropped, stat_repeated, stat_write_errors, stat_target, stat_queued;
 static _Atomic bool stat_playing;
 
-static void notify_producer(void) {
-    if (atomic_exchange_explicit(&producer_blocked, false, memory_order_acq_rel) && producer_task)
-        xTaskNotifyGive(producer_task);
+/* Wake a blocked producer: always after a control change, otherwise once there is room for the chunk it holds. The fence pairs with
+ * the one in audio_out_pcm (store then load on both sides), so a wakeup cannot get lost. */
+static void notify_producer(bool always) {
+    atomic_thread_fence(memory_order_seq_cst);
+    const uint32_t needs = atomic_load_explicit(&producer_needs, memory_order_relaxed);
+    if (!needs) return;
+    const uint32_t level = atomic_load_explicit(&wpos, memory_order_acquire) - atomic_load_explicit(&rpos, memory_order_relaxed);
+    if (!always && level + needs > capacity) return;
+    if (atomic_exchange_explicit(&producer_needs, 0, memory_order_acq_rel) && producer_task) xTaskNotifyGive(producer_task);
 }
 
 /* ---------------------------------------------------------------- producer */
@@ -134,6 +141,24 @@ dbt_result_t audio_out_stream(bool start, uint32_t rate, uint8_t channels, uint8
     return DBT_OK;
 }
 
+/* n S32 samples as packed S24 (top three bytes, little endian): four samples become three words. The ESP32 stores unaligned words to
+ * internal RAM in hardware (a ring frame can start at any even address). */
+static void pack_s24(uint8_t *d, const uint32_t *in, uint32_t n) {
+    typedef uint32_t __attribute__((aligned(1), may_alias)) word_t;
+    for (; n >= 4; n -= 4, in += 4, d += 12) {
+        const uint32_t a = in[0], b = in[1], c = in[2], e = in[3];
+        ((word_t *)d)[0] = a >> 8 | b >> 8 << 24;
+        ((word_t *)d)[1] = b >> 16 | c >> 8 << 16;
+        ((word_t *)d)[2] = c >> 24 | (e & 0xffffff00u);
+    }
+    for (; n; --n, d += 3) {
+        const uint32_t v = *in++;
+        d[0] = (uint8_t)(v >> 8);
+        d[1] = (uint8_t)(v >> 16);
+        d[2] = (uint8_t)(v >> 24);
+    }
+}
+
 dbt_result_t audio_out_pcm(const void *samples, uint16_t frames, uint32_t rate, uint8_t channels,
                            uint8_t sample_bytes) {
     if (!ring || !samples || !frames) return DBT_INVALID;
@@ -141,36 +166,23 @@ dbt_result_t audio_out_pcm(const void *samples, uint16_t frames, uint32_t rate, 
                     sample_bytes != applied_sample_bytes))
         return DBT_INVALID; /* PCM outside a started stream or with another format */
     if (!room_for(frames)) {
-        atomic_store_explicit(&producer_blocked, true, memory_order_seq_cst);
+        atomic_store_explicit(&producer_needs, frames, memory_order_relaxed);
+        atomic_thread_fence(memory_order_seq_cst);
         if (!room_for(frames)) return DBT_BUSY; /* writer wakes us when it frees space */
-        atomic_store_explicit(&producer_blocked, false, memory_order_relaxed);
+        atomic_store_explicit(&producer_needs, 0, memory_order_relaxed);
     }
     uint32_t w = atomic_load_explicit(&wpos, memory_order_relaxed);
+    const uint32_t index = w % applied_capacity;
+    uint32_t first = applied_capacity - index; /* frames up to the end of the ring */
+    if (first > frames) first = frames;
     if (applied_store_bytes == applied_sample_bytes) {
-        uint32_t at = (w % applied_capacity) * applied_frame_bytes;
-        uint32_t bytes = (uint32_t)frames * applied_frame_bytes;
-        uint32_t first = applied_capacity * applied_frame_bytes - at;
-        if (first > bytes) first = bytes;
-        memcpy(ring + at, samples, first);
-        if (bytes > first) memcpy(ring, (const uint8_t *)samples + first, bytes - first);
-    } else { /* S32 in, packed S24 (top three bytes) stored */
-        const int32_t *in = (const int32_t *)samples;
-        uint32_t index = w % applied_capacity, n = (uint32_t)frames * applied_channels;
-        uint8_t *d = ring + index * applied_frame_bytes;
-        for (uint32_t i = 0, c = 0; i < n; ++i) {
-            uint32_t v = (uint32_t)in[i];
-            d[0] = (uint8_t)(v >> 8);
-            d[1] = (uint8_t)(v >> 16);
-            d[2] = (uint8_t)(v >> 24);
-            d += 3;
-            if (++c == applied_channels) {
-                c = 0;
-                if (++index == applied_capacity) {
-                    index = 0;
-                    d = ring;
-                }
-            }
-        }
+        memcpy(ring + index * applied_frame_bytes, samples, first * applied_frame_bytes);
+        if (frames > first)
+            memcpy(ring, (const uint8_t *)samples + first * applied_frame_bytes, (frames - first) * applied_frame_bytes);
+    } else { /* S32 in, packed S24 stored */
+        const uint32_t *in = samples;
+        pack_s24(ring + index * applied_frame_bytes, in, first * applied_channels);
+        if (frames > first) pack_s24(ring, in + first * applied_channels, (frames - first) * applied_channels);
     }
     atomic_store_explicit(&wpos, w + frames, memory_order_release);
     if (atomic_load_explicit(&writer_waiting, memory_order_acquire)) xTaskNotifyGive(writer_task_handle);
@@ -309,7 +321,7 @@ static void apply_control(void) {
     }
     atomic_store_explicit(&stat_playing, state == OUT_PLAY, memory_order_relaxed);
     atomic_store_explicit(&ack, g, memory_order_release);
-    notify_producer();
+    notify_producer(true);
 }
 
 static void wait_for_work(TickType_t ticks) {
@@ -373,7 +385,8 @@ static void writer(void *unused) {
         atomic_store_explicit(&stat_queued, queued, memory_order_relaxed);
         uint32_t total = level + queued;
         if (state == OUT_PREFILL) {
-            bool ring_full = level + CHUNK_FRAMES >= capacity;
+            /* full = the producer cannot continue (at 192 kHz the ring is smaller than the start level) */
+            bool ring_full = level + CHUNK_FRAMES >= capacity || atomic_load_explicit(&producer_needs, memory_order_acquire);
             if (!ring_full && (total < start || level < ring_start)) {
                 wait_for_work(pdMS_TO_TICKS(10));
                 continue;
@@ -442,7 +455,7 @@ static void writer(void *unused) {
             atomic_fetch_add_explicit(&stat_dropped, 1, memory_order_relaxed);
         }
         atomic_store_explicit(&rpos, r + n + (slip < 0 ? 1u : 0u), memory_order_release);
-        notify_producer();
+        notify_producer(false);
         size_t written = 0;
         esp_err_t err = i2s_channel_write(channel, out_buffer, out_frames * 8u, &written, pdMS_TO_TICKS(200));
         if (err != ESP_OK) {

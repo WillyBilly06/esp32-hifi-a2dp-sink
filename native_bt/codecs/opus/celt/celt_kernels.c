@@ -230,14 +230,14 @@ void celt_imdct(const celt_sig *in, int stride, celt_sig *out, int n4, const cel
 }
 
 /* Reading them from flash would push out the program, which runs from the same cache. The rotations of the FFT take 1.9 KB and are worth it
- * from frames of 10 ms. */
-enum { TW5 = 96 * 8 * 2, TW3 = 32 * 4 * 2, TW4 = 8 * 6 * 2 };
+ * from frames of 10 ms. The table of the pulse codebooks is read at random for every band. */
+enum { TW5 = 96 * 8 * 2, TW3 = 32 * 4 * 2, TW4 = 8 * 6 * 2, PULSES = 1272 * 4 };
 int celt_tables_size(int samples)
 {
    const int n4 = samples >= 960 ? 480 : samples / 2;
-   return 6 * n4 + (n4 > 60 ? 6 * 60 : 0) + (n4 >= 240 ? TW5 + TW3 + TW4 : 0);
+   return PULSES + 6 * n4 + (n4 > 60 ? 6 * 60 : 0) + (n4 >= 240 ? TW5 + TW3 + TW4 : 0);
 }
-static const opus_int16 *keep(char **memory, const opus_int16 *from, int bytes)
+static const void *keep(char **memory, const void *from, int bytes)
 {
    void *const to = memcpy(*memory, from, (size_t)bytes);
    *memory += bytes;
@@ -249,6 +249,8 @@ void celt_tables_copy(celt_tables_t *t, void *memory, int samples)
    char *m = memory;
    int size;
    *t = celt_flash_tables;
+   t->pulses[0] = keep(&m, t->pulses[0], PULSES);
+   for (size = 1; size < 15; size++) t->pulses[size] = t->pulses[0] + (celt_flash_tables.pulses[size] - celt_flash_tables.pulses[0]);
    for (size = 0; size < 4; size++) if (480 >> size == n4 || size == 3) {
       t->rot[size] = keep(&m, t->rot[size], 4 * (480 >> size));
       t->rev[size] = keep(&m, t->rev[size], 2 * (480 >> size));

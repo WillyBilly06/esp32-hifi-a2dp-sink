@@ -60,7 +60,7 @@ uint8_t *dbt_codec_allocate(dbt_codec_decoder_t *decoder,uint32_t bytes);
 void dbt_codec_release(dbt_codec_decoder_t *decoder,void *bytes);
 
 #define DBT_CODEC_WORKER_JOBS 4u
-#define DBT_CODEC_PCM_CHUNK_FRAMES 256u
+#define DBT_CODEC_PCM_CHUNK_FRAMES 256u /* default, see pcm_chunk_frames */
 #define DBT_CODEC_PCM_STALL_MS 200u
 typedef struct {
     uint32_t binding,token,epoch;
@@ -120,10 +120,11 @@ typedef struct {
     void (*wake_owner)(void *context);
     dbt_result_t (*stream)(void *context,bool start,const dbt_codec_config_t *config);
     /* Requires resumable codecs and nonblocking providers. The default copies
-     * chunks <=256 frames; BUSY consumes nothing. async_pcm instead retains an
+     * chunks <=pcm_chunk_frames; BUSY consumes nothing. async_pcm instead retains an
      * immutable loan until acknowledged. Stream hooks must also be
      * nonblocking/transactional before product integration. */
     bool deferred_pcm;
+    uint16_t pcm_chunk_frames; /* largest copied chunk; 0 = DBT_CODEC_PCM_CHUNK_FRAMES */
     dbt_codec_stream_async_t async_stream;
     /* Optional bounded, nonblocking diagnostics. Called by host producer or
      * decoder consumer; the receiver must handle these two writers safely.
@@ -217,7 +218,7 @@ dbt_result_t dbt_codec_worker_receipt(dbt_codec_worker_t *worker,dbt_codec_recei
  * requested media work budget. Legacy
  * mode counts packet operations (including a DBT_PROGRESS continuation);
  * deferred mode counts one codec emission/resume or one
- * <=256-frame PCM chunk. A BUSY provider is attempted once and then returns. */
+ * PCM chunk (at most pcm_chunk_frames). A BUSY provider is attempted once and then returns. */
 uint16_t dbt_codec_worker_step(dbt_codec_worker_t *worker,uint32_t now_ms,uint16_t media_budget);
 /* Worker-only scheduling queries. Arm one deadline/notification wait when not
  * runnable. The render provider wakes the worker when space becomes available. */

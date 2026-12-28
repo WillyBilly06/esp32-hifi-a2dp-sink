@@ -19,7 +19,6 @@ for n4 in (480, 240, 120, 60):
 o.append(out('static const opus_int16 tw5[96 * 8]', [v for u in range(96) for q in range(1, 5) for v in tw[u * q]], 16))
 o.append(out('static const opus_int16 tw3[32 * 4]', [v for u in range(32) for q in range(1, 3) for v in tw[5 * u * q]], 16))
 o.append(out('static const opus_int16 tw4[8 * 6]', [v for u in range(8) for q in range(1, 4) for v in tw[15 * u * q]], 12))
-o.append('const celt_tables_t celt_flash_tables = {{rot480, rot240, rot120, rot60}, {rev480, rev240, rev120, rev60}, tw5, tw3, tw4};\n')
 # U(n, k) = U(n - 1, k) + U(n, k - 1) + U(n - 1, k - 1): row n holds k = n .. last[n]
 last = [176, 176, 176, 176, 176, 176, 96, 54, 37, 28, 24, 19, 18, 16, 14]; U = {}
 for n in range(15):
@@ -30,7 +29,7 @@ for n in range(15): at.append(len(v) - n); v += [U[n, k] for k in range(n, last[
 assert max(v) < 2 ** 32
 body = ',\n'.join('   ' + ', '.join(f'{x}u' for x in v[i:i + 12]) for i in range(0, len(v), 12))
 o.append(f'/* U(n, k), k = n .. {last} */\nstatic const opus_uint32 pvq[{len(v)}] = {{\n{body}\n}};\n')
-o.append('const opus_uint32 *const celt_pvq_row[15] = {' + ', '.join(f'pvq + {a}' for a in at) + '};\n')
+o.append('const celt_tables_t celt_flash_tables = {{rot480, rot240, rot120, rot60}, {rev480, rev240, rev120, rev60}, tw5, tw3, tw4,\n   {' + ', '.join(f'pvq + {a}' for a in at) + '}};\n')
 open(sys.argv[2], 'w', newline='\n').write('\n'.join(o))
 if len(sys.argv) > 3:       # check against libopus' cwrs.c
     s = open(sys.argv[3]).read(); s = re.sub(r'#if defined\(CUSTOM_MODES\).*?(?:#else(.*?))?#endif', lambda m: m[1] or '', s, flags=re.S)

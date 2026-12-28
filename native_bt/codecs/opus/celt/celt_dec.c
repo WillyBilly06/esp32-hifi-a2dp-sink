@@ -857,7 +857,7 @@ int celt_decode_with_ec_dred(CELTDecoder * OPUS_RESTRICT st, const unsigned char
    celt_decode_bands(mode, start, end, X, C==2 ? X+N : NULL, collapse_masks,
          pulses, shortBlocks, spread_decision, dual_stereo, intensity, tf_res,
          len*(8<<BITRES)-anti_collapse_rsv, balance, dec, LM, codedBands, &st->rng,
-         st->disable_inv);
+         st->disable_inv, &st->tables);
 
    if (anti_collapse_rsv > 0)
    {

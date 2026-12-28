@@ -1,16 +1,14 @@
-/* PVQ codeword decoding with the precomputed U(N,K) table (const, stays in flash).
+/* PVQ codeword decoding with the precomputed U(N,K) table.
  * From libopus 1.1 celt/cwrs.c (BSD license, see COPYING.opus), decoder half only. Samsung's encoder uses the
  * same 1272-entry table, so every (N,K) the encoder can produce is covered. */
 #include "ssc_ec.h"
-#define IMIN(a,b) ((a) < (b) ? (a) : (b))
-#define IMAX(a,b) ((a) > (b) ? (a) : (b))
-#define celt_assert(x) ((void)0)
+#include "ssc_internal.h"
+#include <string.h>
 
-/*U(N,K) = U(K,N) := N>0?K>0?U(N-1,K)+U(N,K-1)+U(N-1,K-1):0:K>0?1:0*/
-# define CELT_PVQ_U(_n,_k) (CELT_PVQ_U_ROW[IMIN(_n,_k)][IMAX(_n,_k)])
+/*U(N,K) = U(K,N) := N>0?K>0?U(N-1,K)+U(N,K-1)+U(N-1,K-1):0:K>0?1:0
+  Row N holds K = N .. (U is symmetric).*/
 /*V(N,K) := U(N,K)+U(N,K+1) = the number of PVQ codewords for a band of size N
    with K pulses allocated to it.*/
-# define CELT_PVQ_V(_n,_k) (CELT_PVQ_U(_n,_k)+CELT_PVQ_U(_n,(_k)+1))
 
 /*For each V(N,K) supported, we will access element U(min(N,K+1),max(N,K+1)).
   Thus, the number of entries in row I is the larger of the maximum number of
@@ -246,12 +244,12 @@ static const opus_uint32 *const CELT_PVQ_U_ROW[15]={
 
 /* Decodes the codeword number `index` of n values with k pulses into y; returns the sum of the squares.
  * n goes down by one per value, so the two table entries for "no pulse here" stay in the same two rows until a pulse is found. */
-static uint32_t cwrsi(int n, int k, opus_uint32 index, int32_t *y)
+static uint32_t cwrsi(int n, int k, opus_uint32 index, int32_t *y, const uint32_t *const *rows)
 {
     uint32_t yy = 0, p, q;
     while (n > 2) {
         if (k >= n) {                                /* many pulses */
-            const opus_uint32 *const row = CELT_PVQ_U_ROW[n];
+            const uint32_t *const row = rows[n];
             const int k0 = k;
             int s, v;
             p = row[k + 1];
@@ -259,7 +257,7 @@ static uint32_t cwrsi(int n, int k, opus_uint32 index, int32_t *y)
             index -= p & (uint32_t)s;
             if (row[n] > index) {
                 k = n;
-                do p = CELT_PVQ_U_ROW[--k][n]; while (p > index);
+                do p = rows[--k][n]; while (p > index);
             } else {                                 /* largest k with row[k] <= index; row[n] is one */
                 int step;
                 while (k - 8 >= n && row[k - 8] > index) k -= 8;
@@ -273,7 +271,7 @@ static uint32_t cwrsi(int n, int k, opus_uint32 index, int32_t *y)
             *y++ = (v + s) ^ s;
             n--;
         } else {                                     /* many values */
-            const opus_uint32 *low = CELT_PVQ_U_ROW[k] + n, *high = CELT_PVQ_U_ROW[k + 1] + n;
+            const uint32_t *low = rows[k] + n, *high = rows[k + 1] + n;
             for (;;) {
                 p = *low;
                 q = *high;
@@ -288,7 +286,7 @@ static uint32_t cwrsi(int n, int k, opus_uint32 index, int32_t *y)
                 int s, v;
                 s = -(index >= q);
                 index -= q & (uint32_t)s;
-                do p = CELT_PVQ_U_ROW[--k][n]; while (p > index);
+                do p = rows[--k][n]; while (p > index);
                 index -= p;
                 v = k0 - k;
                 yy += (uint32_t)(v * v);
@@ -314,10 +312,19 @@ static uint32_t cwrsi(int n, int k, opus_uint32 index, int32_t *y)
     return yy;
 }
 
-uint32_t ssc_cwrs_decode_pulses(int32_t *y, int n, int k, ec_dec *d)
+typedef char ssc_cwrs_size_is_right[sizeof CELT_PVQ_U_DATA == SSC_CWRS_BYTES ? 1 : -1];
+void ssc_cwrs_rows(const uint32_t **rows, uint32_t *copy)
+{
+    int n;
+    memcpy(copy, CELT_PVQ_U_DATA, sizeof CELT_PVQ_U_DATA);
+    for (n = 0; n < 15; n++) rows[n] = copy + (CELT_PVQ_U_ROW[n] - CELT_PVQ_U_DATA);
+}
+
+uint32_t ssc_cwrs_decode_pulses(int32_t *y, int n, int k, ec_dec *d, const uint32_t *const *rows)
 {
     /* ec_dec_uint(V(n, k)); V(n, k) = U(n, k) + U(n, k + 1) */
-    const uint32_t top = CELT_PVQ_V(n, k) - 1;
+    const uint32_t *const row = rows[n < k ? n : k];
+    const uint32_t top = row[n < k ? k : n] + (n <= k ? row[k + 1] : rows[k + 1][n]) - 1;
     const int bits = ssc_ilog32(top) - 8;
     uint32_t i;
     if (bits > 0) {
@@ -329,5 +336,5 @@ uint32_t ssc_cwrs_decode_pulses(int32_t *y, int n, int k, ec_dec *d)
         i = ssc_ec_fs(d, top + 1);
         ssc_ec_take(d, i, i + 1, top + 1);
     }
-    return cwrsi(n, k, i, y);
+    return cwrsi(n, k, i, y, rows);
 }

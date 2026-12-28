@@ -137,7 +137,6 @@ static int ssc_qb_pulses2bits(const ssc_band_mode *m, int band, int LM, int puls
 }
 
 /* = decode side of ssc_encode_pulses: ec_dec_uint(V(N,K)) then CWRS. Returns the sum of the squares. */
-uint32_t ssc_cwrs_decode_pulses(int32_t *y, int n, int k, ec_dec *ec); /* ssc_cwrs.c (table-based) */
 
 /* ---------------------------------------------------------------------- */
 /* vq.c (float)                                                            */
@@ -187,10 +186,10 @@ static unsigned ssc_extract_collapse_mask(const int32_t *iy, int N0, int B)
    return mask;
 }
 
-static unsigned ssc_alg_unquant(float *X, int N, int K, int spread, int B, ec_dec *ec, float gain)
+static unsigned ssc_alg_unquant(float *X, int N, int K, int spread, int B, ec_dec *ec, float gain, const uint32_t *const *rows)
 {
    int32_t *const iy = (int32_t *)X;         /* the pulses are replaced by their values in place */
-   const uint32_t Ryy = ssc_cwrs_decode_pulses(iy, N, K, ec);
+   const uint32_t Ryy = ssc_cwrs_decode_pulses(iy, N, K, ec, rows);
    const unsigned mask = B <= 1 ? 1 : ssc_extract_collapse_mask(iy, N / B, B);
    ssc_pulses(X, N, gain / sqrtf((float)(int32_t)Ryy));      /* normalise_residual */
    ssc_exp_rotation(X, N, -1, B, K, spread);
@@ -452,7 +451,7 @@ static unsigned ssc_quant_partition(ssc_band_ctx *ctx, float *X, int N, int b, i
       }
       if (q != 0) {
          int K = ssc_get_pulses(q);
-         cm = ssc_alg_unquant(X, N, K, ctx->spread, B, ctx->ec, gain);
+         cm = ssc_alg_unquant(X, N, K, ctx->spread, B, ctx->ec, gain, ctx->m->pulse_rows);
       } else {
          /* no pulse: fold or noise (resynth-only; opus 1.1 behaviour) */
          int j;

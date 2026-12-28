@@ -7,5 +7,7 @@ idf_component_register(
     PRIV_REQUIRES native_bt codec_core sbc_decoder opus_decoder aac_decoder aptx_decoder ldac_decoder lhdcv5_decoder ssc_decoder
                   bt nvs_flash esp_timer esp_driver_i2s esp_driver_gpio heap log freertos)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)
+# The PCM copy runs in the decoder task.
+set_source_files_properties("audio_out.c" PROPERTIES COMPILE_OPTIONS "-O2")
 # LHDC V5 is built here (lhdcv5_decoder above); the public copy of this firmware leaves it out.
 target_compile_definitions(${COMPONENT_LIB} PRIVATE PURE_SINK_LHDC=1)

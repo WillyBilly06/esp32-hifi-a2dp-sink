@@ -33,7 +33,7 @@ phone ──BR/EDR──> ESP32 controller (VHCI, core 1)
 ```
 
 * **Back-pressure**: the worker runs in deferred-PCM mode. The PCM hook copies
-  one ≤256-frame chunk into the ring or returns `DBT_BUSY`; the writer wakes the
+  one frame (≤1024 samples per channel) into the ring or returns `DBT_BUSY`; the writer wakes the
   decoder when it frees space. HCI receive credits are limited to free encoded
   queue slots while streaming, so a full ring
   throttles the phone instead of dropping packets.

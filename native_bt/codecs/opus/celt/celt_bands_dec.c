@@ -192,13 +192,12 @@ static unsigned root(opus_uint32 x)                    /* integer part of the sq
 
 /* ------------------------------------------------------------------ pulses */
 
-/* U(n, k), n <= 14, k = n .. : number of ways to place k pulses, without the sign of the first */
-#define U(n, k) (celt_pvq_row[IMIN(n, k)][IMAX(n, k)])
+/* celt_tables_t.pulses for n places and k pulses in any order */
+#define U(n, k) (rows[IMIN(n, k)][IMAX(n, k)])
 
 /* Writes the index-th combination of k pulses in n places; returns the sum of the squares. n >= 2, k >= 1. */
-static opus_uint32 place_pulses(celt_norm *y, int n, int k, opus_uint32 index)
+static opus_uint32 place_pulses(celt_norm *y, int n, int k, opus_uint32 index, const opus_uint32 *const *rows)
 {
-   const opus_uint32 *const *const rows = celt_pvq_row;
    opus_uint32 p, yy = 0;
    while (n > 2) {
       if (k >= n) {                                    /* many pulses */
@@ -294,10 +293,10 @@ static void set_norm(celt_norm *X, int N, opus_val32 energy, opus_val16 gain)
    celt_scale(X, N, MULT16_16_P15(rsqrt_norm(t), gain), k + 1);
 }
 
-static unsigned decode_pulse_band(celt_norm *X, int N, int K, int spread, int B, ec_dec *d, opus_val16 gain)
+static unsigned decode_pulse_band(celt_norm *X, int N, int K, int spread, int B, ec_dec *d, opus_val16 gain, const opus_uint32 *const *rows)
 {
    const opus_uint32 total = U(N, K) + U(N, K + 1);
-   const opus_uint32 yy = place_pulses(X, N, K, decode_uint(d, total));
+   const opus_uint32 yy = place_pulses(X, N, K, decode_uint(d, total), rows);
    unsigned mask = 1;
    if (B > 1) {
       const int N0 = (int)((unsigned)N / (unsigned)B);
@@ -325,6 +324,7 @@ void renormalise_vector(celt_norm *X, int N, opus_val16 gain, int arch)
 
 typedef struct {
    const CELTMode *m;
+   const opus_uint32 *const *pulses;
    ec_dec *ec;
    int i, spread, tf_change, intensity, disable_inv;
    opus_int32 remaining_bits;
@@ -553,7 +553,7 @@ static unsigned decode_partition(band_ctx *c, celt_norm *X, int N, int b, int B,
       bits = lo ? cache[lo] + 1 : 0;
       c->remaining_bits -= bits;
    }
-   if (lo) return decode_pulse_band(X, N, get_pulses(lo), c->spread, B, c->ec, gain);
+   if (lo) return decode_pulse_band(X, N, get_pulses(lo), c->spread, B, c->ec, gain, c->pulses);
    {
       /* no pulses: noise or a copy of lower bands */
       const unsigned all = (unsigned)(1UL << B) - 1;
@@ -678,7 +678,7 @@ static unsigned decode_band_stereo(band_ctx *c, celt_norm *X, celt_norm *Y, int 
 
 void celt_decode_bands(const CELTMode *m, int start, int end, celt_norm *X_, celt_norm *Y_, unsigned char *collapse_masks, const int *pulses,
                        int short_blocks, int spread, int dual_stereo, int intensity, const int *tf_res, opus_int32 total_bits, opus_int32 balance,
-                       ec_dec *d, int LM, int coded_bands, opus_uint32 *seed, int disable_inv)
+                       ec_dec *d, int LM, int coded_bands, opus_uint32 *seed, int disable_inv, const celt_tables_t *tables)
 {
    const opus_int16 *const eBands = m->eBands;
    const int M = 1 << LM, B = short_blocks ? M : 1, C = Y_ != NULL ? 2 : 1, norm_offset = M * eBands[start], norm_size = M * eBands[m->nbEBands - 1] - norm_offset;
@@ -691,6 +691,7 @@ void celt_decode_bands(const CELTMode *m, int start, int end, celt_norm *X_, cel
    norm = norm_;
    norm2 = norm + norm_size;
    c.m = m;
+   c.pulses = tables->pulses;
    c.ec = d;
    c.intensity = intensity;
    c.seed = *seed;

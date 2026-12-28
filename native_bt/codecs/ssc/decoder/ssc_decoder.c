@@ -50,7 +50,8 @@ struct ssc_decoder {
     unsigned char collapse_masks[C * NB];
     int out_valid;               /* the frame part of pf[] holds a good decoded frame */
     ssc_postfilter_state *pf[C]; /* also holds each channel's band shapes, spectrum and output frame */
-    float *tables;               /* RAM copy of ssc_long_tables: from flash they compete with the code for the cache */
+    float *tables;               /* RAM copies of ssc_long_tables and the pulse table: from flash they compete with */
+    uint32_t *pulse_table;       /* the code for the cache */
     ssc_alloc_fn alloc;
     ssc_free_fn release;
     void *alloc_ctx;
@@ -111,6 +112,7 @@ void ssc_decoder_destroy(ssc_decoder *st) {
     for (c = 0; c < C; c++)
         if (st->pf[c]) st->release(st->alloc_ctx, st->pf[c]);
     if (st->tables) st->release(st->alloc_ctx, st->tables);
+    if (st->pulse_table) st->release(st->alloc_ctx, st->pulse_table);
     st->release(st->alloc_ctx, st);
 }
 
@@ -132,7 +134,8 @@ ssc_decoder *ssc_decoder_create_with_allocator(int sample_rate, ssc_alloc_fn all
         ok = ok && st->pf[c];
     }
     st->tables = (float *)alloc(ctx, sizeof ssc_long_tables);
-    if (!ok || !st->tables) {
+    st->pulse_table = (uint32_t *)alloc(ctx, SSC_CWRS_BYTES);
+    if (!ok || !st->tables || !st->pulse_table) {
         ssc_decoder_destroy(st);
         return NULL;
     }
@@ -143,6 +146,7 @@ ssc_decoder *ssc_decoder_create_with_allocator(int sample_rate, ssc_alloc_fn all
     st->bm.logN = st->am->logN;
     st->bm.cache_index = st->am->cache_index;
     st->bm.cache_bits = st->am->cache_bits;
+    ssc_cwrs_rows(st->bm.pulse_rows, st->pulse_table);
     ssc_decoder_reset(st);
     return st;
 }

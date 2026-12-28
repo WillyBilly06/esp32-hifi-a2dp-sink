@@ -231,8 +231,6 @@ static const opus_int16 tw4[8 * 6] = {
    12540, -30274, -23171, -23171, -30274, 12540, 6393, -32138, -30274, -12540, -18205, 27246
 };
 
-const celt_tables_t celt_flash_tables = {{rot480, rot240, rot120, rot60}, {rev480, rev240, rev120, rev60}, tw5, tw3, tw4};
-
 /* U(n, k), k = n .. [176, 176, 176, 176, 176, 176, 96, 54, 37, 28, 24, 19, 18, 16, 14] */
 static const opus_uint32 pvq[1272] = {
    1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
@@ -343,4 +341,5 @@ static const opus_uint32 pvq[1272] = {
    45046719u, 103274625u, 224298231u, 464387817u, 921406335u, 1759885185u, 3248227095u, 251595969u, 579168825u, 1267854873u, 2653649025u, 1409933619u
 };
 
-const opus_uint32 *const celt_pvq_row[15] = {pvq + 0, pvq + 176, pvq + 351, pvq + 525, pvq + 698, pvq + 870, pvq + 1041, pvq + 1131, pvq + 1178, pvq + 1207, pvq + 1226, pvq + 1240, pvq + 1248, pvq + 1254, pvq + 1257};
+const celt_tables_t celt_flash_tables = {{rot480, rot240, rot120, rot60}, {rev480, rev240, rev120, rev60}, tw5, tw3, tw4,
+   {pvq + 0, pvq + 176, pvq + 351, pvq + 525, pvq + 698, pvq + 870, pvq + 1041, pvq + 1131, pvq + 1178, pvq + 1207, pvq + 1226, pvq + 1240, pvq + 1248, pvq + 1254, pvq + 1257}};

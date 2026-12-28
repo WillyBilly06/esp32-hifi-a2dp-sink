@@ -528,7 +528,7 @@ static uint16_t deferred_step(dbt_codec_worker_t *w,uint32_t now,uint16_t budget
         uint32_t read=atomic_load_explicit(&w->media_read,memory_order_relaxed);
         if(w->pending_pcm){
             uint16_t remaining=(uint16_t)(w->pending_frames-w->pending_offset);
-            uint16_t take=remaining>DBT_CODEC_PCM_CHUNK_FRAMES?DBT_CODEC_PCM_CHUNK_FRAMES:remaining;
+            uint16_t chunk=w->hooks.pcm_chunk_frames?w->hooks.pcm_chunk_frames:DBT_CODEC_PCM_CHUNK_FRAMES,take=remaining>chunk?chunk:remaining;
             uint32_t stride=(uint32_t)w->decoder.config.channels*w->decoder.config.sample_bytes;
             const media_t *slot=read_slot(w,read);
             trace(w,DBT_CODEC_PCM_BEGIN,slot,slot->sequence,slot->ssrc,DBT_OK);
