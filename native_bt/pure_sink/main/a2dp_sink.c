@@ -1,7 +1,7 @@
 /* A2DP sink for pure playback: endpoint/capability tables and validators
  * copied from esp32_probe/main/probe_audio.c, the shared codec worker
  * (dbt_codec_worker_*) in deferred-PCM mode, and one decoder task on core 0.
- * PCM goes straight to audio_out (ring buffer + I2S writer). */
+ * PCM goes straight into the DMA buffers of the I2S (audio_out). */
 #include "a2dp_sink.h"
 
 #include <inttypes.h>
@@ -30,7 +30,9 @@
 #define A2DP_MEDIA_SLOTS 16u /* encoded jitter reserve; see queue_policy */
 #define DELAY_REPORT_PERIOD_MS 1000u /* as the original firmware; sources may wait for the first one */
 #define INFO_LOG_SPACING_MS 1000u
-#define PCM_CHUNK_FRAMES 1024u /* a whole frame of every codec: one pass of the decoder task per frame */
+#define PCM_STALL_MS 1000u /* the decoder waits while the start buffer fills up: far longer than audio_out lets that take */
+#define WORDS_MOST 40960u /* 300 ms of LHDC at 1000 kbps */
+#define PCM_CHUNK_FRAMES 480u /* one DMA buffer of the output */
 
 static const char *TAG = "a2dp";
 
@@ -105,6 +107,11 @@ static char previous_label[16];
 /* In-band parameters observed by the media hook (host owner). */
 static int32_t info_value = -1, info_logged = -1;
 static uint32_t info_logged_at;
+static uint32_t media_lost; /* packets missing in the RTP sequence: dropped by the phone before they were sent */
+static uint16_t media_next;
+static uint32_t media_skips, media_skipped_ms, media_time; /* audio left out without a gap in the sequence: thrown away by the phone's encoder queue */
+static bool media_seen;
+static uint32_t media_count;
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
@@ -249,6 +256,30 @@ static void release(void *context, uint8_t *bytes) {
     (void)context;
     heap_caps_free(bytes);
 }
+/* The packet queue: free instruction RAM, which takes 32-bit accesses only and is of no use to anything else. */
+/* Largest free block of the real instruction RAM. The allocator also counts the upper DRAM as executable; that is normal memory, which the
+ * queue must leave alone. */
+static bool spare_block(walker_heap_into_t heap, walker_block_info_t block, void *largest) {
+    if (heap.start < 0x40070000 || heap.start >= 0x400A0000) return true;
+    if (!block.used && block.size > *(size_t *)largest) *(size_t *)largest = block.size;
+    return true;
+}
+static uint8_t *allocate_words(void *context, uint32_t *bytes) {
+    (void)context;
+    /* Nothing else can use this memory, so the queue takes what there is, up to WORDS_MOST. In steps of 2 KB: the allocator finds a block
+     * for certain only when the size lies on a step of its size table. */
+    size_t largest = 0;
+    heap_caps_walk(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT, spare_block, &largest);
+    uint32_t most = largest > WORDS_MOST ? WORDS_MOST : (uint32_t)largest & ~2047u;
+    if (most > *bytes) {
+        uint8_t *memory = heap_caps_malloc(most, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+        if (memory) {
+            *bytes = most;
+            return memory;
+        }
+    }
+    return heap_caps_malloc(*bytes, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+}
 static void wake_worker(void *context) {
     (void)context;
     if (decoder_task) xTaskNotifyGive(decoder_task);
@@ -257,7 +288,7 @@ static void wake_owner(void *context) {
     (void)context;
     xTaskNotifyGive(owner);
 }
-/* Decoder task: copy one chunk (at most PCM_CHUNK_FRAMES frames) into the ring or report BUSY. */
+/* Decoder task: write one chunk (at most PCM_CHUNK_FRAMES frames) to the output or report BUSY. */
 static dbt_result_t pcm(void *context, const void *samples, uint16_t frames, const dbt_codec_config_t *config,
                         uint32_t timestamp) {
     (void)context;
@@ -265,7 +296,7 @@ static dbt_result_t pcm(void *context, const void *samples, uint16_t frames, con
     if (!config) return DBT_INVALID;
     return audio_out_pcm(samples, frames, config->rate, config->channels, config->sample_bytes);
 }
-/* Decoder task: START/SUSPEND/CLOSE/fault. Nonblocking hand-off to the writer. */
+/* Decoder task: START/SUSPEND/CLOSE/fault. */
 static dbt_result_t stream(void *context, bool start, const dbt_codec_config_t *config) {
     (void)context;
     static bool started; /* decoder-task only */
@@ -277,19 +308,17 @@ static dbt_result_t stream(void *context, bool start, const dbt_codec_config_t *
 }
 static dbt_codec_queue_t queue_policy(void *context, const dbt_codec_config_t *config) {
     (void)context;
-    /* Encoded packets are the jitter reserve (5-10x smaller than PCM): 16 slots for the high-rate codecs
-     * (AAC, LDAC, LHDC, SSC; 96 kHz SSC packets may carry two frames), 8 for the light ones. */
-    uint8_t depth = 8;
-    if (config->ops == &dbt_aac_codec || config->ops == &dbt_ldac_codec || config->ops == &dbt_ssc_codec ||
-        IS_LHDC(config))
-        depth = 16;
+    (void)config;
+    /* Encoded packets are the jitter reserve, 5-10x smaller than PCM: room for 16 full-size packets, or about 45 of the small ones that
+     * LHDC sends at 1000 kbps. It costs nothing, as the queue lies in memory that nothing else can use (allocate_words). */
+    uint8_t depth = 16;
     uint8_t low = (uint8_t)(depth / 2u);
     if (low > depth - 3u) low = (uint8_t)(depth - 3u);
     return (dbt_codec_queue_t){depth, low};
 }
 
 /* Host owner, per queued packet: PCM frames it will decode to. 0 = unknown, which turns the encoded-queue
- * estimate off until the next stream start (audio_out then buffers on the PCM ring alone). */
+ * estimate off until the next stream start (audio_out then buffers on its own frames alone). */
 static uint32_t media_frame_count(const dbt_codec_config_t *c, const dbt_avdtp_media_t *p) {
     if (!c || !c->ops || !p || !p->payload || !p->size) return 0;
     const uint8_t *b = p->payload;
@@ -302,7 +331,7 @@ static uint32_t media_frame_count(const dbt_codec_config_t *c, const dbt_avdtp_m
     if (c->ops == &dbt_aac_codec || c->ops == &dbt_opus_codec) return c->samples; /* one access unit per packet */
     return 0;
 }
-/* I2S writer task: encoded audio queued ahead of the decoder, in PCM frames. */
+/* Decoder task: encoded audio queued ahead of the decoder, in PCM frames. */
 static uint32_t encoded_frames(void) {
     uint32_t frames = 0;
     return dbt_codec_worker_buffered_frames(&worker, &frames) ? frames : 0;
@@ -333,6 +362,7 @@ static dbt_result_t sink_work(void *context, const dbt_sink_job_t *job) {
         }
     } else if (job->operation == DBT_SINK_START) {
         info_value = info_logged = -1; /* log the first in-band parameters again */
+        media_seen = false;
     }
     return result;
 }
@@ -349,6 +379,22 @@ static void sink_event(void *context, dbt_sink_event_t event, dbt_stream_state_t
 }
 /* Host owner: peek at in-band codec parameters, then queue for the decoder. */
 static dbt_result_t media(void *context, const dbt_avdtp_media_t *packet) {
+    ++media_count;
+    if (packet) {
+        const uint32_t frames = family == FAM_LHDC || family == FAM_LDAC ? media_frame_count(&host_config, packet) : 0;
+        if (media_seen) {
+            const uint32_t gap = packet->timestamp - media_time;
+            media_lost += (uint16_t)(packet->sequence - media_next);
+            if (frames && packet->sequence == media_next && gap && gap < 5u * host_config.rate) {
+                ++media_skips;
+                media_skipped_ms += gap * 1000u / host_config.rate;
+                ESP_LOGW(TAG, "the phone left out %" PRIu32 " ms of audio", gap * 1000u / host_config.rate);
+            }
+        }
+        media_time = packet->timestamp + frames;
+        media_next = (uint16_t)(packet->sequence + 1u);
+        media_seen = true;
+    }
     if (packet && packet->payload && packet->size >= 4) {
         const uint8_t *p = packet->payload;
         int32_t value = -1;
@@ -377,12 +423,13 @@ static void decode_loop(void *unused) {
             taskYIELD();
             continue;
         }
-        TickType_t wait = portMAX_DELAY;
+        TickType_t wait = audio_out_poll() ? pdMS_TO_TICKS(20) : portMAX_DELAY;
         uint32_t when;
         if (dbt_codec_worker_deadline(&worker, &when)) {
             int32_t remaining = (int32_t)(when - now_ms());
-            wait = remaining <= 0 ? 0 : pdMS_TO_TICKS((uint32_t)remaining);
-            if (remaining > 0 && !wait) wait = 1;
+            TickType_t rest = remaining <= 0 ? 0 : pdMS_TO_TICKS((uint32_t)remaining);
+            if (remaining > 0 && !rest) rest = 1;
+            if (rest < wait) wait = rest;
         }
         /* Notifications sent before this call stay pending: no lost wakeup. */
         (void)ulTaskNotifyTake(pdTRUE, wait);
@@ -402,7 +449,10 @@ dbt_result_t a2dp_sink_init(dbt_runtime_t *runtime, TaskHandle_t host_owner) {
     hooks.stream = stream;
     hooks.deferred_pcm = true; /* copied chunk by chunk; BUSY = back-pressure */
     hooks.pcm_chunk_frames = PCM_CHUNK_FRAMES;
+    hooks.pcm_stall_ms = PCM_STALL_MS;
     hooks.queue_policy = queue_policy;
+    hooks.allocate_words = allocate_words;
+    hooks.release_words = release;
     dbt_result_t result = dbt_codec_worker_init(&worker, hooks, A2DP_RX_MTU, A2DP_MEDIA_SLOTS);
     if (result != DBT_OK) return result;
     result = dbt_codec_worker_set_media_frames(&worker, media_frame_count);
@@ -520,6 +570,7 @@ void a2dp_sink_poll(uint32_t now) {
         if (resident && !resident_seen) {
             ESP_LOGI(TAG, "codec opened: %s, decoder working set %" PRIu32 " bytes", codec_label(&host_config), resident);
             pure_sink_heap_log("codec open");
+            pure_sink_heap_restart(); /* the minimum now belongs to this stream */
         } else if (!resident) {
             ESP_LOGI(TAG, "codec closed (released %" PRIu32 " bytes)", resident_seen);
             pure_sink_heap_log("codec close");
@@ -546,7 +597,7 @@ uint32_t a2dp_sink_wait_ms(uint32_t now) {
 
 /* Credit policy from probe_audio.c: while streaming, never let more ACL
  * packets in than free encoded slots (minus one for a partial PDU). */
-uint16_t a2dp_sink_rx_credit_window(void) { return 3u; }
+uint16_t a2dp_sink_rx_credit_window(void) { return 5u; }
 uint16_t a2dp_sink_rx_credit_limit(void *context, const dbt_link_t *link, uint16_t pending, uint16_t window) {
     (void)context;
     if (!pending) return 0;
@@ -555,18 +606,22 @@ uint16_t a2dp_sink_rx_credit_limit(void *context, const dbt_link_t *link, uint16
         !profile.signaling.serial || profile.signaling.handle != link->handle ||
         profile.signaling.generation != link->generation)
         return pending;
-    uint32_t free_slots = dbt_codec_worker_free_slots(&worker);
-    if (!free_slots) return 0;
-    uint32_t outside = window > pending ? window - pending : 0;
-    uint32_t free = free_slots - 1u;
-    if (free <= outside) return 0;
-    uint32_t allowed = free - outside;
-    return allowed < pending ? (uint16_t)allowed : pending;
+    /* One permit is one radio packet: at most 1024 bytes, 24 more as a record of the packet queue. */
+    uint32_t free_slots = dbt_codec_worker_free_packets(&worker, 1024u + 24u);
+    const uint32_t outside = window > pending ? window - pending : 0, taken = outside + 1u;
+    const uint32_t allowed = free_slots > taken ? free_slots - taken : 0;
+    if (allowed >= pending) return pending;
+    /* The rest follows with the next batch. Only when the radio is about to run out of permits the decoder has to call. */
+    if (outside + allowed <= window / 2u) dbt_codec_worker_want_room(&worker);
+    return (uint16_t)allowed;
 }
 
 bool a2dp_sink_connected(void) { return initialized && profile.active; }
 bool a2dp_sink_streaming(void) { return initialized && profile.active && profile.sink.state == DBT_STREAM_STREAMING; }
 uint32_t a2dp_sink_decode_busy_us(void) { return atomic_load_explicit(&decode_busy_us, memory_order_relaxed); }
+uint32_t a2dp_sink_media_count(void) { return media_count; }
+uint32_t a2dp_sink_media_lost(void) { return media_lost; }
+uint32_t a2dp_sink_media_skipped_ms(void) { return media_skipped_ms; }
 uint32_t a2dp_sink_media_dropped(void) { return atomic_load_explicit(&worker.media_drops, memory_order_relaxed); }
 uint32_t a2dp_sink_media_rejected(void) { return initialized ? profile.sink.media_rejected : 0u; }
 uint32_t a2dp_sink_codec_bytes(void) { return atomic_load_explicit(&worker.resident_bytes, memory_order_relaxed); }

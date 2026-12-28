@@ -1,30 +1,23 @@
-/* Pure playback output.
+/* Pure playback output: the decoder writes straight into the DMA buffers of the I2S.
  *
- * decoder task (core 0)                         I2S writer task (core 1)
- *   audio_out_stream(start/stop) --gen/ack-->     apply: flush ring, (re)create I2S on rate change
- *   audio_out_pcm(frames) --> PCM ring (source format) --> convert to 32-bit stereo slots
- *                                                          * volume (one multiply), drift slip
- *                                                          --> i2s_channel_write (blocks on DMA)
+ * decoder task                                   I2S interrupt
+ *   audio_out_stream(start/stop)
+ *   audio_out_pcm(frames) --> 32-bit stereo,
+ *        volume --> DMA buffer                   counts the buffers played and wakes the
+ *   BUSY while all buffers are full              decoder when half of them are empty
  *
- * The ring stores S16 as is and 32-bit codec output as packed S24 (the DAC
- * path is 24-bit; the low byte is below its noise floor), so a 64 KB ring
- * holds 371 ms of 44.1 kHz S16 stereo, 227 ms of 48 kHz S24 or 113 ms of
- * 96 kHz S24. Conversion to the 32-bit I2S slot happens per chunk on the
- * writer into one small static buffer. No EQ, limiter, dither or DSP.
+ * There is no output task, no PCM ring and no copy in between. The DMA buffers are allocated once, at startup, so they lie below everything
+ * a codec allocates and never split the heap between two streams; another sample rate only changes the clock.
  *
- * Jitter buffer: the total buffered audio is the PCM ring PLUS the encoded
- * packets still queued for the decoder (reported by the A2DP layer). Encoded
- * audio is 5-10x smaller than PCM, so most of the Bluetooth jitter reserve
- * stays compressed: playback (re)starts once AUDIO_OUT_BUFFER_MS are buffered
- * in total, and the decoder keeps the ring topped up from the queue.
+ * Jitter buffer: the total buffered audio is the DMA buffers PLUS the encoded packets still queued for the decoder (reported by the A2DP
+ * layer). Encoded audio is 5-10x smaller than PCM, so nearly all of the Bluetooth jitter reserve stays compressed: playback (re)starts
+ * once AUDIO_OUT_BUFFER_MS are buffered in total, and the decoder keeps the DMA buffers topped up from the queue.
  *
- * Clock drift: the phone's media clock and our APLL differ by tens of ppm.
- * Instead of a resampler, the writer tracks a slow moving average of the TOTAL
- * buffered audio (time constant ~2.5 s, so Bluetooth bursts do not trigger it,
- * and a ring held full by back-pressure is not mistaken for drift) and, only
- * while that average is more than DRIFT_BAND_MS away from its set-point, drops
- * or repeats ONE stereo frame per 4 I2S chunks (max ~50 frames/s, i.e. ~1000
- * ppm of correction capacity versus typical <100 ppm drift). */
+ * Clock drift: the phone's media clock and our APLL differ by tens of ppm. The samples are never touched: a slow moving average of the
+ * TOTAL buffered audio (time constant ~2.5 s, so Bluetooth bursts do not trigger it) tunes the APLL itself, in steps of about 1.5 ppm and
+ * by at most TRIM_MAX_PPM, so that the average returns to its set-point. Every decoded sample reaches the DAC exactly once.
+ * Only without that clock (APLL not available, or chip revision 0, whose APLL has no fine divider) one stereo frame is dropped or repeated
+ * per 2 buffers while the average is more than DRIFT_BAND_MS away from the set-point. */
 #include "audio_out.h"
 
 #include <math.h>
@@ -32,162 +25,56 @@
 #include <string.h>
 
 #include "driver/i2s_std.h"
-#include "esp_heap_caps.h"
+#include "esp_attr.h"
+#include "esp_chip_info.h"
 #include "esp_log.h"
+#include "esp_private/regi2c_ctrl.h"
 #include "esp_timer.h"
+#include "soc/regi2c_apll.h"
 #include "soc/soc_caps.h"
 
-#define RING_MAX_BYTES (64u * 1024u)
-#define RING_MIN_BYTES (24u * 1024u)
-#define DMA_DESCRIPTORS 4u /* 4 x 240 frames: 20 ms at 48 kHz, 10 ms at 96 kHz */
-#define DMA_FRAMES 240u
-#define CHUNK_FRAMES 240u
-#define DMA_FRAMES_TOTAL (DMA_DESCRIPTORS * DMA_FRAMES)
-#define WRITER_STACK 3072u
-#define WRITER_PRIORITY 21
-#define WRITER_CORE 1
+#define BUFFERS 6u  /* 15 ms at 192 kHz, 60 ms at 48 kHz: the decoder refills three at a time */
+#define FRAMES 480u /* per buffer (the DMA takes up to 511) */
+#define CAPACITY (BUFFERS * FRAMES)
 #define DRIFT_BAND_MS 20u
-#define RING_MIN_START_MS 40u /* PCM decoded ahead before the DMA starts */
-#define DRIFT_SHIFT 9         /* moving average over 512 chunks (~2.5 s at 48 kHz) */
-#define DRIFT_SPACING 4u      /* at most one slip per 4 chunks */
+#define DRIFT_SHIFT 8    /* moving average over 256 buffers (~2.5 s at 48 kHz) */
+#define DRIFT_SPACING 2u /* at most one correction per 2 buffers */
+#define TRIM_MAX_PPM 300 /* half a hundredth of a semitone */
+#define TRIM_PPM_PER_MS 8 /* 50 ppm of drift: 6 ms beside the set-point */
 #define VOLUME_RANGE_DB 50.0f /* AVRCP 1 -> -50 dB, 127 -> 0 dB, 0 -> mute */
 
 static const char *TAG = "audio_out";
 
-typedef struct {
-    bool start;
-    uint32_t rate;
-    uint8_t channels, sample_bytes;
-} control_t;
 typedef enum { OUT_IDLE, OUT_PREFILL, OUT_PLAY, OUT_DRAIN } out_state_t;
 
-/* Shared ring. wpos is written only by the producer, rpos only by the writer
- * (including flushes, which happen only while the producer is gated). */
-static uint8_t *ring;
-static uint32_t ring_bytes;
-static _Atomic uint32_t wpos, rpos;
+/* The DMA plays its buffers round and round, from the first one on after every start. Buffer number n lies in buffer[n % BUFFERS]: the
+ * numbers below `played` are done (and cleared by the driver), `played` is playing, `filled` is the one the decoder writes next. */
+static int32_t *buffer[BUFFERS];
+static _Atomic uint32_t played;
+static _Atomic uint32_t wake_at; /* wake the decoder at this count */
+static _Atomic bool learning;    /* startup: the driver tells us its buffers */
+static TaskHandle_t producer;
 
-/* Producer -> writer control. gen is bumped by the producer after it stores a
- * new control; the writer applies it and publishes ack=gen. Until then the
- * producer gets BUSY, so it can never write into a ring being flushed. */
-static portMUX_TYPE control_lock = portMUX_INITIALIZER_UNLOCKED;
-static control_t control;
-static _Atomic uint32_t gen, ack;
-/* Applied format, written by the writer before the ack (release) and read by
- * the producer after observing the ack (acquire). */
-static bool applied_start;
-static uint32_t applied_rate, applied_frame_bytes, applied_capacity;
-static uint8_t applied_channels, applied_sample_bytes, applied_store_bytes;
-/* Encoded audio queued ahead of the decoder, in output frames (A2DP layer). */
-static uint32_t (*encoded_probe)(void);
+/* Decoder task only (audio_out_stats reads some of it). */
+static out_state_t state;
+static uint32_t filled, fill_at; /* buffer being written and frames already in it */
+static uint32_t rate_now;
+static uint8_t channels_now, sample_bytes_now;
+static uint32_t start_level, target, band, queued_peak; /* frames */
+static int32_t level_average_q8;
+static uint32_t buffers_since_trim;
+static int64_t prefill_began_us, last_underrun_log_us;
+static uint32_t (*encoded_probe)(void); /* encoded audio queued ahead of the decoder, in output frames (A2DP layer) */
+static i2s_chan_handle_t channel;
+static bool channel_enabled, channel_apll;
+static uint32_t channel_rate;
+static uint32_t trim_base, trim_now; /* APLL multiplier * 65536: nominal and as programmed; base 0 = cannot be tuned */
 
-static _Atomic uint32_t producer_needs; /* frames of room the blocked producer waits for, 0 = not blocked */
-static _Atomic bool writer_waiting;
-static TaskHandle_t writer_task_handle, producer_task;
 static _Atomic int32_t gain_q16 = 65536;
 static _Atomic uint32_t volume_now = 127;
-
-/* Writer-owned state. */
-static i2s_chan_handle_t channel;
-static bool channel_enabled;
-static uint32_t channel_rate;
-static out_state_t state;
-/* start = total buffered audio (ring + encoded queue) that ends a (re)prefill;
- * ring_start = PCM that must also be in the ring; target = drift set-point for
- * the total once the DMA queue has been filled (start - DMA frames). */
-static uint32_t frame_bytes, capacity, start, ring_start, target, band;
-/* Largest encoded backlog seen in this stream. At high rates (192 kHz S24: 56 ms ring) the ring plus
- * the packet queue cannot hold the full target; the drift set-point is capped at 3/4 of the ring
- * plus this backlog, so the controller does not repeat frames forever chasing an unreachable level. */
-static uint32_t queued_peak;
-static uint8_t in_channels, in_sample_bytes;
-static int32_t level_average_q8;
-static uint32_t chunks_since_slip;
-static int64_t prefill_began_us, last_underrun_log_us;
-static int32_t out_buffer[(CHUNK_FRAMES + 1u) * 2u];
-
-static _Atomic uint32_t stat_underruns, stat_dropped, stat_repeated, stat_write_errors, stat_target, stat_queued;
+static _Atomic uint32_t stat_underruns, stat_dropped, stat_repeated, stat_target, stat_queued, stat_level;
+static _Atomic int32_t stat_trim_ppm;
 static _Atomic bool stat_playing;
-
-/* Wake a blocked producer: always after a control change, otherwise once there is room for the chunk it holds. The fence pairs with
- * the one in audio_out_pcm (store then load on both sides), so a wakeup cannot get lost. */
-static void notify_producer(bool always) {
-    atomic_thread_fence(memory_order_seq_cst);
-    const uint32_t needs = atomic_load_explicit(&producer_needs, memory_order_relaxed);
-    if (!needs) return;
-    const uint32_t level = atomic_load_explicit(&wpos, memory_order_acquire) - atomic_load_explicit(&rpos, memory_order_relaxed);
-    if (!always && level + needs > capacity) return;
-    if (atomic_exchange_explicit(&producer_needs, 0, memory_order_acq_rel) && producer_task) xTaskNotifyGive(producer_task);
-}
-
-/* ---------------------------------------------------------------- producer */
-static bool acked(void) {
-    return atomic_load_explicit(&ack, memory_order_acquire) == atomic_load_explicit(&gen, memory_order_relaxed);
-}
-static bool room_for(uint32_t frames) {
-    if (!acked() || !applied_start) return false;
-    uint32_t level = atomic_load_explicit(&wpos, memory_order_relaxed) - atomic_load_explicit(&rpos, memory_order_acquire);
-    return level <= applied_capacity && applied_capacity - level >= frames;
-}
-
-dbt_result_t audio_out_stream(bool start, uint32_t rate, uint8_t channels, uint8_t sample_bytes) {
-    if (!ring || !writer_task_handle) return start ? DBT_INVALID : DBT_OK;
-    if (start && (!rate || channels < 1 || channels > 2 || sample_bytes < 2 || sample_bytes > 4)) return DBT_INVALID;
-    portENTER_CRITICAL(&control_lock);
-    control = (control_t){start, rate, channels, sample_bytes};
-    atomic_fetch_add_explicit(&gen, 1, memory_order_release);
-    portEXIT_CRITICAL(&control_lock);
-    xTaskNotifyGive(writer_task_handle);
-    return DBT_OK;
-}
-
-/* n S32 samples as packed S24 (top three bytes, little endian): four samples become three words. The ESP32 stores unaligned words to
- * internal RAM in hardware (a ring frame can start at any even address). */
-static void pack_s24(uint8_t *d, const uint32_t *in, uint32_t n) {
-    typedef uint32_t __attribute__((aligned(1), may_alias)) word_t;
-    for (; n >= 4; n -= 4, in += 4, d += 12) {
-        const uint32_t a = in[0], b = in[1], c = in[2], e = in[3];
-        ((word_t *)d)[0] = a >> 8 | b >> 8 << 24;
-        ((word_t *)d)[1] = b >> 16 | c >> 8 << 16;
-        ((word_t *)d)[2] = c >> 24 | (e & 0xffffff00u);
-    }
-    for (; n; --n, d += 3) {
-        const uint32_t v = *in++;
-        d[0] = (uint8_t)(v >> 8);
-        d[1] = (uint8_t)(v >> 16);
-        d[2] = (uint8_t)(v >> 24);
-    }
-}
-
-dbt_result_t audio_out_pcm(const void *samples, uint16_t frames, uint32_t rate, uint8_t channels,
-                           uint8_t sample_bytes) {
-    if (!ring || !samples || !frames) return DBT_INVALID;
-    if (acked() && (!applied_start || rate != applied_rate || channels != applied_channels ||
-                    sample_bytes != applied_sample_bytes))
-        return DBT_INVALID; /* PCM outside a started stream or with another format */
-    if (!room_for(frames)) {
-        atomic_store_explicit(&producer_needs, frames, memory_order_relaxed);
-        atomic_thread_fence(memory_order_seq_cst);
-        if (!room_for(frames)) return DBT_BUSY; /* writer wakes us when it frees space */
-        atomic_store_explicit(&producer_needs, 0, memory_order_relaxed);
-    }
-    uint32_t w = atomic_load_explicit(&wpos, memory_order_relaxed);
-    const uint32_t index = w % applied_capacity;
-    uint32_t first = applied_capacity - index; /* frames up to the end of the ring */
-    if (first > frames) first = frames;
-    if (applied_store_bytes == applied_sample_bytes) {
-        memcpy(ring + index * applied_frame_bytes, samples, first * applied_frame_bytes);
-        if (frames > first)
-            memcpy(ring, (const uint8_t *)samples + first * applied_frame_bytes, (frames - first) * applied_frame_bytes);
-    } else { /* S32 in, packed S24 stored */
-        const uint32_t *in = samples;
-        pack_s24(ring + index * applied_frame_bytes, in, first * applied_channels);
-        if (frames > first) pack_s24(ring, in + first * applied_channels, (frames - first) * applied_channels);
-    }
-    atomic_store_explicit(&wpos, w + frames, memory_order_release);
-    if (atomic_load_explicit(&writer_waiting, memory_order_acquire)) xTaskNotifyGive(writer_task_handle);
-    return DBT_OK;
-}
 
 /* ------------------------------------------------------------------ volume */
 void audio_out_set_volume(uint8_t volume) {
@@ -203,7 +90,50 @@ void audio_out_set_volume(uint8_t volume) {
     atomic_store_explicit(&volume_now, volume, memory_order_relaxed);
 }
 
+/* ------------------------------------------------------------- APLL tuning */
+/* f = crystal * (4 + sdm2 + sdm1/256 + sdm0/65536) / (2 * (o_div + 2)). Only the multiplier is written: no recalibration, no gap. */
+static void trim_begin(bool apll) {
+    esp_chip_info_t chip;
+    esp_chip_info(&chip);
+    trim_base = trim_now = 0;
+    if (apll && chip.revision >= 100)
+        trim_base = trim_now = ((4u + REGI2C_READ_MASK(I2C_APLL, I2C_APLL_DSDM2)) << 16) |
+                               ((uint32_t)REGI2C_READ_MASK(I2C_APLL, I2C_APLL_DSDM1) << 8) |
+                               REGI2C_READ_MASK(I2C_APLL, I2C_APLL_DSDM0);
+    atomic_store_explicit(&stat_trim_ppm, 0, memory_order_relaxed);
+}
+static void trim_set(int32_t ppm) {
+    if (ppm > TRIM_MAX_PPM) ppm = TRIM_MAX_PPM;
+    if (ppm < -TRIM_MAX_PPM) ppm = -TRIM_MAX_PPM;
+    const uint32_t next = trim_base + (uint32_t)((int32_t)(trim_base >> 4) * ppm / 62500); /* base * ppm / 10^6 */
+    atomic_store_explicit(&stat_trim_ppm, ppm, memory_order_relaxed);
+    if (next == trim_now) return;
+    const uint32_t sdm = next - (4u << 16), changed = next ^ trim_now;
+    if (changed >> 16) REGI2C_WRITE_MASK(I2C_APLL, I2C_APLL_DSDM2, sdm >> 16);
+    if (changed >> 8 & 255u) REGI2C_WRITE_MASK(I2C_APLL, I2C_APLL_DSDM1, sdm >> 8 & 255u);
+    if (changed & 255u) REGI2C_WRITE_MASK(I2C_APLL, I2C_APLL_DSDM0, sdm & 255u);
+    trim_now = next;
+}
+
 /* --------------------------------------------------------------------- I2S */
+/* A buffer has been played; the driver clears it after this, so a buffer that is not refilled in time plays as silence. */
+static bool IRAM_ATTR buffer_played(i2s_chan_handle_t handle, i2s_event_data_t *event, void *context) {
+    (void)handle;
+    (void)context;
+    uint32_t count = atomic_load_explicit(&played, memory_order_relaxed);
+    if (atomic_load_explicit(&learning, memory_order_relaxed)) {
+        if (count < BUFFERS) buffer[count] = event->dma_buf;
+    } else {
+        /* An interrupt that came too late stands for more than one buffer. */
+        for (unsigned i = 0; i < BUFFERS && buffer[count % BUFFERS] != event->dma_buf; ++i) ++count;
+    }
+    ++count;
+    const uint32_t before = atomic_exchange_explicit(&played, count, memory_order_seq_cst);
+    const uint32_t wanted = atomic_load_explicit(&wake_at, memory_order_seq_cst);
+    BaseType_t higher = pdFALSE;
+    if (producer && (int32_t)(before - wanted) < 0 && (int32_t)(count - wanted) >= 0) vTaskNotifyGiveFromISR(producer, &higher);
+    return higher == pdTRUE;
+}
 static void channel_stop(void) {
     if (channel && channel_enabled) (void)i2s_channel_disable(channel);
     channel_enabled = false;
@@ -214,10 +144,17 @@ static void channel_delete(void) {
     channel = NULL;
     channel_rate = 0;
 }
+static esp_err_t channel_start(void) {
+    atomic_store_explicit(&played, 0, memory_order_relaxed);
+    atomic_store_explicit(&wake_at, 0, memory_order_relaxed);
+    const esp_err_t err = i2s_channel_enable(channel);
+    channel_enabled = err == ESP_OK;
+    return err;
+}
 static esp_err_t channel_create(uint32_t rate, bool apll) {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
-    chan_cfg.dma_desc_num = DMA_DESCRIPTORS;
-    chan_cfg.dma_frame_num = DMA_FRAMES;
+    chan_cfg.dma_desc_num = BUFFERS;
+    chan_cfg.dma_frame_num = FRAMES;
     chan_cfg.auto_clear_after_cb = true; /* underrun plays zeros, never stale audio */
     esp_err_t err = i2s_new_channel(&chan_cfg, &channel, NULL);
     if (err != ESP_OK) {
@@ -240,18 +177,43 @@ static esp_err_t channel_create(uint32_t rate, bool apll) {
     (void)apll;
 #endif
     err = i2s_channel_init_std_mode(channel, &std_cfg);
+    const i2s_event_callbacks_t callbacks = {.on_sent = buffer_played};
+    if (err == ESP_OK) err = i2s_channel_register_event_callback(channel, &callbacks, NULL);
+    if (err == ESP_OK) {
+        /* one round of silence tells where the driver has put its buffers */
+        atomic_store(&learning, true);
+        err = channel_start();
+        for (unsigned ms = 0; err == ESP_OK && atomic_load(&played) < BUFFERS; ++ms) {
+            if (ms > 500u) err = ESP_ERR_TIMEOUT;
+            vTaskDelay(1);
+        }
+        channel_stop();
+        atomic_store(&learning, false);
+    }
     if (err != ESP_OK) {
-        (void)i2s_del_channel(channel);
-        channel = NULL;
+        channel_delete();
         return err;
     }
     channel_rate = rate;
-    channel_enabled = false;
+    channel_apll = apll;
+    trim_begin(apll);
     return ESP_OK;
 }
 static esp_err_t channel_prepare(uint32_t rate) {
+    channel_stop();
     if (channel && channel_rate == rate) return ESP_OK;
-    channel_delete(); /* sample rate changed: re-create the channel */
+    if (channel) {
+        i2s_std_clk_config_t clock = I2S_STD_CLK_DEFAULT_CONFIG(rate);
+#if SOC_I2S_SUPPORTS_APLL
+        if (channel_apll) clock.clk_src = I2S_CLK_SRC_APLL;
+#endif
+        if (i2s_channel_reconfig_std_clock(channel, &clock) == ESP_OK) {
+            channel_rate = rate;
+            trim_begin(channel_apll);
+            return ESP_OK;
+        }
+        channel_delete();
+    }
     esp_err_t err = channel_create(rate, true);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "I2S with APLL at %u Hz failed (%s), using the default clock", (unsigned)rate, esp_err_to_name(err));
@@ -260,259 +222,238 @@ static esp_err_t channel_prepare(uint32_t rate) {
     return err;
 }
 
-/* ------------------------------------------------------------------ writer */
-static void apply_control(void) {
-    control_t c;
-    uint32_t g;
-    portENTER_CRITICAL(&control_lock);
-    c = control;
-    g = atomic_load_explicit(&gen, memory_order_acquire);
-    portEXIT_CRITICAL(&control_lock);
-    /* The producer is gated (ack != gen), so the ring can be flushed here. */
-    if (c.start) {
-        atomic_store_explicit(&rpos, atomic_load_explicit(&wpos, memory_order_acquire), memory_order_release);
-        in_channels = c.channels;
-        in_sample_bytes = c.sample_bytes == 4 ? 3 : c.sample_bytes; /* S32 is stored as packed S24 */
-        frame_bytes = (uint32_t)c.channels * in_sample_bytes;
-        capacity = ring_bytes / frame_bytes;
-        /* AUDIO_OUT_BUFFER_MS is the total buffered audio (encoded queue + ring
-         * + DMA) when playback starts; afterwards the DMA holds DMA_FRAMES_TOTAL
-         * of it. A ring that fills up also ends the prefill (no queue estimate,
-         * or the queue is full). */
-        start = (uint32_t)((uint64_t)c.rate * AUDIO_OUT_BUFFER_MS / 1000u);
-        ring_start = (uint32_t)((uint64_t)c.rate * RING_MIN_START_MS / 1000u);
-        if (ring_start > capacity * 85u / 100u) ring_start = capacity * 85u / 100u;
-        target = start > DMA_FRAMES_TOTAL + start / 3u ? start - DMA_FRAMES_TOTAL : start / 3u;
-        band = c.rate * DRIFT_BAND_MS / 1000u;
-        if (band > target / 2u) band = target / 2u;
-        level_average_q8 = (int32_t)(target << 8);
-        chunks_since_slip = 0;
-        queued_peak = 0;
-        esp_err_t err = channel_prepare(c.rate);
-        applied_start = err == ESP_OK;
-        applied_rate = c.rate;
-        applied_channels = c.channels;
-        applied_sample_bytes = c.sample_bytes;
-        applied_store_bytes = in_sample_bytes;
-        applied_frame_bytes = frame_bytes;
-        applied_capacity = capacity;
-        atomic_store_explicit(&stat_target, target, memory_order_relaxed);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "I2S setup for %u Hz failed: %s", (unsigned)c.rate, esp_err_to_name(err));
-            state = OUT_IDLE;
-        } else {
-            state = OUT_PREFILL;
-            prefill_began_us = esp_timer_get_time();
-            ESP_LOGI(TAG, "stream start: %u Hz %s %s -> I2S 32-bit stereo, buffer %u ms (ring %u ms as %s + encoded queue)",
-                     (unsigned)c.rate, c.sample_bytes == 2 ? "S16" : c.sample_bytes == 3 ? "S24" : "S32",
-                     c.channels == 1 ? "mono" : "stereo", (unsigned)AUDIO_OUT_BUFFER_MS,
-                     (unsigned)((uint64_t)capacity * 1000u / c.rate), in_sample_bytes == 2 ? "S16" : "S24");
+/* ------------------------------------------------------------------ levels */
+static uint32_t queued_frames(void) {
+    uint32_t queued = encoded_probe ? encoded_probe() : 0;
+    if (queued > 2u * rate_now) queued = 0; /* implausible estimate: ignore */
+    atomic_store_explicit(&stat_queued, queued, memory_order_relaxed);
+    return queued;
+}
+/* Frames in the DMA buffers, with the one that is playing. */
+static uint32_t output_frames(void) {
+    const int32_t ahead = (int32_t)(filled - atomic_load_explicit(&played, memory_order_acquire));
+    return ahead > 0 ? (uint32_t)ahead * FRAMES + fill_at : 0;
+}
+static void prefill(void) {
+    channel_stop();
+    atomic_store_explicit(&played, 0, memory_order_relaxed);
+    filled = fill_at = 0;
+    state = OUT_PREFILL;
+    prefill_began_us = esp_timer_get_time();
+    atomic_store_explicit(&stat_playing, false, memory_order_relaxed);
+}
+/* Start once enough audio waits, here and in the packet queue. If it does not come, or if the queue is unknown, start anyway after a while. */
+static bool start_when_ready(void) {
+    const uint32_t queued = queued_frames(), here = filled * FRAMES + fill_at;
+    const int64_t waited = esp_timer_get_time() - prefill_began_us;
+    if (!here || (here + queued < start_level && waited < (queued ? 2000 : 1000) * (int64_t)AUDIO_OUT_BUFFER_MS)) return false;
+    if (filled < BUFFERS) memset(buffer[filled] + 2u * fill_at, 0, (FRAMES - fill_at) * 8u);
+    for (uint32_t i = filled + 1u; i < BUFFERS; ++i) memset(buffer[i], 0, FRAMES * 8u);
+    const esp_err_t err = channel_start();
+    if (err != ESP_OK) {
+        /* The decoder keeps getting BUSY, times out and the stream is retired. */
+        ESP_LOGE(TAG, "i2s_channel_enable: %s", esp_err_to_name(err));
+        prefill_began_us = esp_timer_get_time();
+        return false;
+    }
+    state = OUT_PLAY;
+    level_average_q8 = (int32_t)((here + queued) << 8); /* start the drift average at the real level */
+    atomic_store_explicit(&stat_playing, true, memory_order_relaxed);
+    ESP_LOGI(TAG, "playing (buffered %u ms: output %u + encoded %u, after %u ms)", (unsigned)((here + queued) * 1000u / rate_now),
+             (unsigned)(here * 1000u / rate_now), (unsigned)(queued * 1000u / rate_now), (unsigned)(waited / 1000));
+    return true;
+}
+static void underrun(void) {
+    const uint32_t count = atomic_fetch_add_explicit(&stat_underruns, 1, memory_order_relaxed) + 1u;
+    prefill();
+    if (prefill_began_us - last_underrun_log_us > 2000000) {
+        last_underrun_log_us = prefill_began_us;
+        ESP_LOGW(TAG, "underrun #%u, re-buffering %u ms", (unsigned)count, (unsigned)AUDIO_OUT_BUFFER_MS);
+    }
+}
+/* Once per buffer: -1 = drop a frame, 1 = repeat one; 0 = nothing, or the clock has been tuned. */
+static int follow_clock(void) {
+    const uint32_t queued = queued_frames(), total = output_frames() + queued;
+    if (queued > queued_peak) queued_peak = queued;
+    /* At high rates the queue may never hold the full target: then the set-point is what it has reached. */
+    uint32_t set_point = CAPACITY * 3u / 4u + queued_peak;
+    if (set_point > target) set_point = target;
+    atomic_store_explicit(&stat_target, set_point, memory_order_relaxed);
+    atomic_store_explicit(&stat_level, total - queued, memory_order_relaxed);
+    level_average_q8 += ((int32_t)(total << 8) - level_average_q8) >> DRIFT_SHIFT;
+    if (++buffers_since_trim < DRIFT_SPACING) return 0;
+    const int32_t away = (level_average_q8 >> 8) - (int32_t)set_point; /* too much buffered = play faster */
+    if (trim_base) {
+        buffers_since_trim = 0;
+        trim_set((int32_t)((int64_t)away * (1000 * TRIM_PPM_PER_MS) / (int32_t)rate_now));
+        return 0;
+    }
+    if (away <= (int32_t)band && away >= -(int32_t)band) return 0;
+    buffers_since_trim = 0;
+    return away > 0 ? -1 : 1;
+}
+
+/* -------------------------------------------------------------- PCM -> DMA */
+/* n frames of the stream's format as 32-bit stereo, with the volume. Full volume passes every bit. */
+static void convert(int32_t *out, const void *samples, uint32_t n, int32_t gain) {
+    const bool unity = gain >= 65536;
+    const uint32_t step = channels_now == 2 ? 1u : 0u;
+    if (sample_bytes_now == 4) {
+        const int32_t *s = samples, g = unity ? 0 : gain << 15;
+        if (unity && step) memcpy(out, s, n * 8u);
+        else if (unity) for (; n; --n, ++s, out += 2) out[0] = out[1] = s[0];
+        else for (; n; --n, s += 1u + step, out += 2) {
+            const int32_t a = s[0], b = s[step];
+            out[0] = (int32_t)((uint32_t)(int32_t)(((int64_t)a * g) >> 32) << 1);
+            out[1] = (int32_t)((uint32_t)(int32_t)(((int64_t)b * g) >> 32) << 1);
         }
-    } else {
-        applied_start = false;
-        if (state == OUT_PLAY) {
-            state = OUT_DRAIN; /* play out what is buffered, then stop the clocks */
-        } else if (state != OUT_IDLE) {
-            atomic_store_explicit(&rpos, atomic_load_explicit(&wpos, memory_order_acquire), memory_order_release);
+    } else if (sample_bytes_now == 2) {
+        const int16_t *s = samples;
+        for (; n; --n, s += 1u + step, out += 2) { /* |sample * gain| <= 2^31 */
+            out[0] = s[0] * gain;
+            out[1] = s[step] * gain;
+        }
+    } else { /* packed 24 bit, little endian */
+        const uint8_t *s = samples;
+        for (; n; --n, s += 3u * (1u + step), out += 2) {
+            const uint8_t *r = s + 3u * step;
+            const int32_t a = (int32_t)((uint32_t)s[0] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 24);
+            const int32_t b = (int32_t)((uint32_t)r[0] << 8 | (uint32_t)r[1] << 16 | (uint32_t)r[2] << 24);
+            out[0] = unity ? a : (int32_t)(((int64_t)a * gain) >> 16);
+            out[1] = unity ? b : (int32_t)(((int64_t)b * gain) >> 16);
+        }
+    }
+}
+
+dbt_result_t audio_out_pcm(const void *samples, uint16_t frames, uint32_t rate, uint8_t channels, uint8_t sample_bytes) {
+    if (!samples || !frames || frames > CAPACITY / 2u) return DBT_INVALID;
+    if ((state != OUT_PREFILL && state != OUT_PLAY) || rate != rate_now || channels != channels_now || sample_bytes != sample_bytes_now)
+        return DBT_INVALID; /* PCM outside a started stream or with another format */
+    if (state == OUT_PLAY && (int32_t)(filled - atomic_load_explicit(&played, memory_order_acquire)) <= 0) underrun();
+    if (state == OUT_PREFILL) {
+        if (!filled && !fill_at) prefill_began_us = esp_timer_get_time(); /* the wait counts from the first audio on */
+        (void)start_when_ready();
+    }
+    const uint32_t done = state == OUT_PLAY ? atomic_load_explicit(&played, memory_order_acquire) : 0;
+    const uint32_t room = (done + BUFFERS - filled) * FRAMES - fill_at;
+    if (room < frames) {
+        if (state == OUT_PLAY) { /* sleep until half of the buffers are empty: then several frames are decoded in a row */
+            const uint32_t at = filled - BUFFERS / 2u;
+            atomic_store_explicit(&wake_at, at, memory_order_seq_cst);
+            if ((int32_t)(atomic_load_explicit(&played, memory_order_seq_cst) - at) >= 0 && producer) xTaskNotifyGive(producer);
+        }
+        return DBT_BUSY;
+    }
+    const uint8_t *in = samples;
+    const uint32_t in_bytes = (uint32_t)channels * sample_bytes;
+    const int32_t gain = atomic_load_explicit(&gain_q16, memory_order_relaxed);
+    for (uint32_t left = frames; left;) {
+        uint32_t n = FRAMES - fill_at;
+        if (n > left) n = left;
+        int32_t *const out = buffer[filled % BUFFERS];
+        convert(out + 2u * fill_at, in, n, gain);
+        in += n * in_bytes;
+        left -= n;
+        fill_at += n;
+        if (fill_at < FRAMES) break;
+        fill_at = 0;
+        ++filled;
+        const int slip = state == OUT_PLAY ? follow_clock() : 0;
+        if (slip < 0) { /* leave out the last frame */
+            --filled;
+            fill_at = FRAMES - 1u;
+            atomic_fetch_add_explicit(&stat_dropped, 1, memory_order_relaxed);
+        } else if (slip > 0 && (int32_t)(filled - atomic_load(&played)) < (int32_t)BUFFERS && left < FRAMES) {
+            memcpy(buffer[filled % BUFFERS], out + 2u * (FRAMES - 1u), 8u); /* play the last frame twice */
+            fill_at = 1;
+            atomic_fetch_add_explicit(&stat_repeated, 1, memory_order_relaxed);
+        }
+    }
+    return DBT_OK;
+}
+
+dbt_result_t audio_out_stream(bool start, uint32_t rate, uint8_t channels, uint8_t sample_bytes) {
+    if (!start) {
+        if (state == OUT_PLAY) { /* play out what is buffered, then stop the clocks (audio_out_poll) */
+            if (fill_at) {
+                memset(buffer[filled % BUFFERS] + 2u * fill_at, 0, (FRAMES - fill_at) * 8u);
+                fill_at = 0;
+                ++filled;
+            }
+            state = OUT_DRAIN;
+            atomic_store_explicit(&wake_at, filled, memory_order_seq_cst);
+        } else if (state == OUT_PREFILL) {
             channel_stop();
             state = OUT_IDLE;
             ESP_LOGI(TAG, "stream stop");
         }
+        atomic_store_explicit(&stat_playing, false, memory_order_relaxed);
+        return DBT_OK;
     }
-    atomic_store_explicit(&stat_playing, state == OUT_PLAY, memory_order_relaxed);
-    atomic_store_explicit(&ack, g, memory_order_release);
-    notify_producer(true);
+    if (!rate || channels < 1 || channels > 2 || sample_bytes < 2 || sample_bytes > 4) return DBT_INVALID;
+    const esp_err_t err = channel_prepare(rate);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "output for %u Hz failed: %s", (unsigned)rate, esp_err_to_name(err));
+        state = OUT_IDLE;
+        return DBT_INVALID;
+    }
+    rate_now = rate;
+    channels_now = channels;
+    sample_bytes_now = sample_bytes;
+    start_level = target = (uint32_t)((uint64_t)rate * AUDIO_OUT_BUFFER_MS / 1000u);
+    band = rate * DRIFT_BAND_MS / 1000u;
+    queued_peak = buffers_since_trim = 0;
+    atomic_store_explicit(&stat_target, target, memory_order_relaxed);
+    prefill();
+    ESP_LOGI(TAG, "stream start: %u Hz %s %s -> I2S 32-bit stereo, buffer %u ms (output %u ms + encoded queue)", (unsigned)rate,
+             sample_bytes == 2 ? "S16" : sample_bytes == 3 ? "S24" : "S32", channels == 1 ? "mono" : "stereo", (unsigned)AUDIO_OUT_BUFFER_MS,
+             (unsigned)(CAPACITY * 1000u / rate));
+    return DBT_OK;
 }
 
-static void wait_for_work(TickType_t ticks) {
-    atomic_store_explicit(&writer_waiting, true, memory_order_seq_cst);
-    (void)ulTaskNotifyTake(pdTRUE, ticks);
-    atomic_store_explicit(&writer_waiting, false, memory_order_relaxed);
-}
-
-/* Convert n frames starting at ring frame index 'from' into 32-bit stereo. */
-static void convert(uint32_t from, uint32_t n, int32_t *out, int32_t gain) {
-    const bool unity = gain >= 65536;
-    while (n) {
-        uint32_t index = from % capacity;
-        uint32_t run = capacity - index;
-        if (run > n) run = n;
-        const uint8_t *src = ring + index * frame_bytes;
-        for (uint32_t i = 0; i < run; ++i) {
-            int32_t left, right;
-            if (in_sample_bytes == 2) {
-                const int16_t *s = (const int16_t *)(const void *)src;
-                int32_t a = s[0], b = in_channels == 2 ? s[1] : s[0];
-                left = unity ? a * 65536 : a * gain; /* |a*gain| <= 2^31 */
-                right = unity ? b * 65536 : b * gain;
-            } else {
-                int32_t a, b;
-                if (in_sample_bytes == 4) {
-                    const int32_t *s = (const int32_t *)(const void *)src;
-                    a = s[0];
-                    b = in_channels == 2 ? s[1] : s[0];
-                } else { /* packed S24 little endian */
-                    a = (int32_t)((uint32_t)src[0] << 8 | (uint32_t)src[1] << 16 | (uint32_t)src[2] << 24);
-                    b = in_channels == 2 ? (int32_t)((uint32_t)src[3] << 8 | (uint32_t)src[4] << 16 | (uint32_t)src[5] << 24) : a;
-                }
-                left = unity ? a : (int32_t)(((int64_t)a * gain) >> 16);
-                right = unity ? b : (int32_t)(((int64_t)b * gain) >> 16);
-            }
-            *out++ = left;
-            *out++ = right;
-            src += frame_bytes;
-        }
-        from += run;
-        n -= run;
+bool audio_out_poll(void) {
+    if (state == OUT_PREFILL) {
+        if (filled || fill_at) return !start_when_ready();
+    } else if (state == OUT_DRAIN) {
+        if ((int32_t)(atomic_load_explicit(&played, memory_order_acquire) - filled) < 0) return true;
+        channel_stop();
+        state = OUT_IDLE;
+        ESP_LOGI(TAG, "stream stop (drained)");
     }
-}
-
-static void writer(void *unused) {
-    (void)unused;
-    for (;;) {
-        if (atomic_load_explicit(&gen, memory_order_acquire) != atomic_load_explicit(&ack, memory_order_relaxed)) {
-            apply_control();
-            continue;
-        }
-        if (state == OUT_IDLE) {
-            wait_for_work(portMAX_DELAY);
-            continue;
-        }
-        uint32_t r = atomic_load_explicit(&rpos, memory_order_relaxed);
-        uint32_t level = atomic_load_explicit(&wpos, memory_order_acquire) - r;
-        uint32_t queued = encoded_probe ? encoded_probe() : 0;
-        if (queued > 2u * applied_rate) queued = 0; /* implausible estimate: ignore */
-        atomic_store_explicit(&stat_queued, queued, memory_order_relaxed);
-        uint32_t total = level + queued;
-        if (state == OUT_PREFILL) {
-            /* full = the producer cannot continue (at 192 kHz the ring is smaller than the start level) */
-            bool ring_full = level + CHUNK_FRAMES >= capacity || atomic_load_explicit(&producer_needs, memory_order_acquire);
-            if (!ring_full && (total < start || level < ring_start)) {
-                wait_for_work(pdMS_TO_TICKS(10));
-                continue;
-            }
-            if (!channel_enabled) {
-                esp_err_t err = i2s_channel_enable(channel);
-                if (err != ESP_OK) {
-                    /* Producer will see BUSY, time out and the stream is retired. */
-                    ESP_LOGE(TAG, "i2s_channel_enable: %s", esp_err_to_name(err));
-                    state = OUT_IDLE;
-                    continue;
-                }
-                channel_enabled = true;
-            }
-            state = OUT_PLAY;
-            level_average_q8 = (int32_t)(total << 8); /* start the drift average at the real level */
-            atomic_store_explicit(&stat_playing, true, memory_order_relaxed);
-            ESP_LOGI(TAG, "playing (buffered %u ms: ring %u + encoded %u, after %u ms)",
-                     (unsigned)(total * 1000u / applied_rate), (unsigned)(level * 1000u / applied_rate),
-                     (unsigned)(queued * 1000u / applied_rate),
-                     (unsigned)((esp_timer_get_time() - prefill_began_us) / 1000));
-        }
-        if (level == 0) {
-            if (state == OUT_DRAIN) {
-                channel_stop();
-                state = OUT_IDLE;
-                atomic_store_explicit(&stat_playing, false, memory_order_relaxed);
-                ESP_LOGI(TAG, "stream stop (drained)");
-                continue;
-            }
-            /* Underrun: the DMA now plays zeros (auto clear); refill to target. */
-            uint32_t count = atomic_fetch_add_explicit(&stat_underruns, 1, memory_order_relaxed) + 1u;
-            int64_t now = esp_timer_get_time();
-            if (now - last_underrun_log_us > 2000000) {
-                last_underrun_log_us = now;
-                ESP_LOGW(TAG, "underrun #%u, re-buffering %u ms", (unsigned)count, (unsigned)(start * 1000u / applied_rate));
-            }
-            state = OUT_PREFILL;
-            prefill_began_us = now;
-            level_average_q8 = (int32_t)(target << 8);
-            atomic_store_explicit(&stat_playing, false, memory_order_relaxed);
-            continue;
-        }
-        uint32_t n = level < CHUNK_FRAMES ? level : CHUNK_FRAMES;
-        int slip = 0;
-        if (state == OUT_PLAY) {
-            if (queued > queued_peak) queued_peak = queued;
-            uint32_t set_point = capacity * 3u / 4u + queued_peak;
-            if (set_point > target) set_point = target;
-            atomic_store_explicit(&stat_target, set_point, memory_order_relaxed);
-            level_average_q8 += ((int32_t)(total << 8) - level_average_q8) >> DRIFT_SHIFT;
-            if (++chunks_since_slip >= DRIFT_SPACING) {
-                if (level_average_q8 > (int32_t)((set_point + band) << 8) && level > n) slip = -1;
-                else if (level_average_q8 < (int32_t)((set_point - band) << 8)) slip = 1;
-                if (slip) chunks_since_slip = 0;
-            }
-        }
-        convert(r, n, out_buffer, atomic_load_explicit(&gain_q16, memory_order_relaxed));
-        uint32_t out_frames = n;
-        if (slip > 0) { /* repeat the last frame: consume less than we play */
-            out_buffer[2u * n] = out_buffer[2u * n - 2u];
-            out_buffer[2u * n + 1u] = out_buffer[2u * n - 1u];
-            ++out_frames;
-            atomic_fetch_add_explicit(&stat_repeated, 1, memory_order_relaxed);
-        } else if (slip < 0) {
-            atomic_fetch_add_explicit(&stat_dropped, 1, memory_order_relaxed);
-        }
-        atomic_store_explicit(&rpos, r + n + (slip < 0 ? 1u : 0u), memory_order_release);
-        notify_producer(false);
-        size_t written = 0;
-        esp_err_t err = i2s_channel_write(channel, out_buffer, out_frames * 8u, &written, pdMS_TO_TICKS(200));
-        if (err != ESP_OK) {
-            if (atomic_fetch_add_explicit(&stat_write_errors, 1, memory_order_relaxed) == 0)
-                ESP_LOGE(TAG, "i2s_channel_write: %s", esp_err_to_name(err));
-            vTaskDelay(1); /* never spin above the host if the driver keeps failing */
-        }
-    }
+    return false;
 }
 
 esp_err_t audio_out_init(void) {
-    if (ring) return ESP_OK;
-    for (uint32_t size = RING_MAX_BYTES; size >= RING_MIN_BYTES; size -= 8u * 1024u) {
-        ring = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        if (ring) {
-            ring_bytes = size;
-            break;
-        }
-    }
-    if (!ring) return ESP_ERR_NO_MEM;
-    audio_out_set_volume(127);
-    if (xTaskCreatePinnedToCore(writer, "i2s_out", WRITER_STACK, NULL, WRITER_PRIORITY, &writer_task_handle,
-                                WRITER_CORE) != pdPASS) {
-        heap_caps_free(ring);
-        ring = NULL;
-        return ESP_ERR_NO_MEM;
-    }
-    ESP_LOGI(TAG, "PCM ring %u KB, I2S BCLK=%d WS=%d DATA=%d, DMA %ux%u frames", (unsigned)(ring_bytes / 1024u),
-             AUDIO_OUT_GPIO_BCLK, AUDIO_OUT_GPIO_WS, AUDIO_OUT_GPIO_DATA, (unsigned)DMA_DESCRIPTORS, (unsigned)DMA_FRAMES);
+    if (channel) return ESP_OK;
+    const esp_err_t err = channel_prepare(48000);
+    if (err != ESP_OK) return err;
+    ESP_LOGI(TAG, "I2S BCLK=%d WS=%d DATA=%d, DMA %ux%u frames", AUDIO_OUT_GPIO_BCLK, AUDIO_OUT_GPIO_WS, AUDIO_OUT_GPIO_DATA,
+             (unsigned)BUFFERS, (unsigned)FRAMES);
     return ESP_OK;
 }
 
-void audio_out_set_producer(TaskHandle_t task) { producer_task = task; }
+void audio_out_set_producer(TaskHandle_t task) { producer = task; }
 void audio_out_set_encoded_probe(uint32_t (*probe)(void)) { encoded_probe = probe; }
-TaskHandle_t audio_out_task(void) { return writer_task_handle; }
 
 uint16_t audio_out_delay_100us(uint32_t rate) {
-    if (!rate) rate = 48000u;
-    (void)rate; /* drift set-point (encoded queue + ring) + DMA queue = the startup buffer */
+    (void)rate; /* the drift control holds the total at the startup buffer */
     return (uint16_t)(AUDIO_OUT_BUFFER_MS * 10u);
 }
 
 void audio_out_stats(audio_out_stats_t *s) {
     if (!s) return;
     memset(s, 0, sizeof(*s));
-    uint32_t r = atomic_load_explicit(&rpos, memory_order_acquire);
-    s->level_frames = atomic_load_explicit(&wpos, memory_order_acquire) - r;
-    s->rate = applied_rate;
-    s->channels = applied_channels;
-    s->sample_bytes = applied_sample_bytes;
-    s->capacity_frames = applied_capacity;
+    s->level_frames = atomic_load_explicit(&stat_level, memory_order_relaxed);
+    s->rate = rate_now;
+    s->channels = channels_now;
+    s->sample_bytes = sample_bytes_now;
+    s->capacity_frames = CAPACITY;
     s->target_frames = atomic_load_explicit(&stat_target, memory_order_relaxed);
     s->queued_frames = atomic_load_explicit(&stat_queued, memory_order_relaxed);
     s->underruns = atomic_load_explicit(&stat_underruns, memory_order_relaxed);
     s->dropped_frames = atomic_load_explicit(&stat_dropped, memory_order_relaxed);
     s->repeated_frames = atomic_load_explicit(&stat_repeated, memory_order_relaxed);
-    s->write_errors = atomic_load_explicit(&stat_write_errors, memory_order_relaxed);
+    s->clock_ppm = atomic_load_explicit(&stat_trim_ppm, memory_order_relaxed);
     s->volume = (uint8_t)atomic_load_explicit(&volume_now, memory_order_relaxed);
     s->playing = atomic_load_explicit(&stat_playing, memory_order_relaxed);
 }

@@ -28,4 +28,6 @@ if(NOT DEFINED ENV{IDF_PATH})
     set(ENV{IDF_PATH} "${local_idf}")
 endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+# The receive queue lies in instruction RAM that is otherwise unused (see dbt_queue.h); every component must agree.
+idf_build_set_property(COMPILE_DEFINITIONS "DBT_QUEUE_WORDS=1" APPEND)
 project(pure_sink)

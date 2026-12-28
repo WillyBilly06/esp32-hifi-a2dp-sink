@@ -3,12 +3,13 @@
  * Bluetooth Classic only (the ESP32 controller runs in dual mode because the
  * host's controller bring-up requires it, but nothing LE is enabled: no
  * advertising, GATT or LE SMP). Services: SDP, A2DP sink (all codecs incl.
- * SSC), AVRCP controller/target. Output: ring buffer + I2S to a PCM5102A.
+ * SSC), AVRCP controller/target. Output: I2S to a PCM5102A.
  *
  * Task layout
- *   core 1: BT controller (prio 23), I2S writer (21), this host owner (20),
- *           bond-store NVS worker (1)
- *   core 0: codec decoder (19)
+ *   core 1: BT controller (prio 23), this host owner (20), bond-store NVS
+ *           worker (1)
+ *   core 0: codec decoder, which also writes the output (19)
+ * With CONFIG_FREERTOS_UNICORE all of them share core 0.
  * The host owner below is a single-threaded event loop modelled on
  * esp32_probe/main/probe_main.c: poll the runtime and every profile, then
  * sleep until the earliest deadline or a notification. */
@@ -40,8 +41,8 @@
 #error "pure_sink requires the original ESP32, controller-only Bluetooth and dual-mode controller"
 #endif
 _Static_assert(PURE_SINK_HOST_PRIORITY < ESP_TASK_BT_CONTROLLER_PRIO, "The host must stay below the controller");
-_Static_assert(CONFIG_BTDM_CTRL_PINNED_TO_CORE == 1 && CONFIG_ESP_MAIN_TASK_AFFINITY == 1,
-               "Controller and host owner share core 1; core 0 is reserved for decoding");
+_Static_assert(CONFIG_BTDM_CTRL_PINNED_TO_CORE == PURE_SINK_RADIO_CORE && CONFIG_ESP_MAIN_TASK_AFFINITY == PURE_SINK_RADIO_CORE,
+               "Controller and host owner share a core; with two cores the other one is reserved for decoding");
 
 #define DEVICE_NAME "BDK SPEAKER"
 #define L2CAP_RX_MAX 4096u
@@ -58,6 +59,18 @@ static dbt_runtime_t runtime;
 static dbt_gap_t gap;
 static TaskHandle_t owner;
 static _Atomic bool vhci_tx_inflight;
+/* The owner loop has a short path for audio: a wakeup that brought nothing but media packets only moves those along and returns credits.
+ * The full round over all services (a lot of code, all of it in flash) runs when `attention` is set, when a deadline is due, and at
+ * least every FULL_ROUND_MS. Everything that is not a media packet or a transport wakeup sets it. */
+#define FULL_ROUND_MS 100u
+static _Atomic bool attention = true;
+/* Handling a packet is cheap, getting there is not: all of that code has to come from flash first. So while music plays, audio packets
+ * only gather in the receive queue. The owner is woken for every BATCH_PACKETS of them and looks by itself every BATCH_MS; all other
+ * packets wake it at once. BATCH_PACKETS stays below the number the controller may send ahead (a2dp_sink_rx_credit_window). */
+#define BATCH_PACKETS 4u
+#define BATCH_MS 20u
+#define BATCH_MIN_BYTES 200u /* no signaling packet is this long */
+static _Atomic bool batching, credits_in_flight;
 static struct {
     bool used;
     uint16_t handle;
@@ -73,12 +86,31 @@ static _Noreturn void park(const char *stage) {
     for (;;) vTaskSuspend(NULL);
 }
 
+/* True size of the largest free block. heap_caps_get_largest_free_block() rounds it down to a step of the allocator's size table (4 KB
+ * at this size). The DRAM of the ESP32 consists of several regions, so this is always less than the whole free heap. */
+static bool larger(walker_heap_into_t heap, walker_block_info_t block, void *largest) {
+    (void)heap;
+    if (!block.used && block.size > *(size_t *)largest) *(size_t *)largest = block.size;
+    return true;
+}
+static unsigned largest_block(uint32_t caps) {
+    size_t largest = 0;
+    heap_caps_walk(caps, larger, &largest);
+    return (unsigned)largest;
+}
 void pure_sink_heap_log(const char *why) {
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     ESP_LOGI(TAG, "heap[%s]: free %u, min %u, largest %u", why, (unsigned)heap_caps_get_free_size(caps),
-             (unsigned)heap_caps_get_minimum_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps));
+             (unsigned)heap_caps_get_minimum_free_size(caps), largest_block(caps));
 }
 
+/* The lowest free heap since the last stream start (codec opened), next to the one since boot. */
+static void heap_watch_restart(void) {
+    static bool watching;
+    if (watching) (void)heap_caps_monitor_local_minimum_free_size_stop();
+    watching = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
+}
+void pure_sink_heap_restart(void) { heap_watch_restart(); }
 static void periodic_log(void) {
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     static uint32_t last_busy;
@@ -90,20 +122,20 @@ static void periodic_log(void) {
     last_at = at;
     audio_out_stats_t s;
     audio_out_stats(&s);
-    TaskHandle_t decoder = a2dp_sink_decoder_task(), writer = audio_out_task();
+    TaskHandle_t decoder = a2dp_sink_decoder_task();
     uint32_t rate = s.rate ? s.rate : 48000u;
     ESP_LOGI(TAG,
-             "heap free %u min %u largest %u | stack free: decoder %u, i2s %u, host %u | codec %s %" PRIu32
-             " B | ring %" PRIu32 "/%" PRIu32 " ms (target %" PRIu32 ") %s | vol %u | underruns %" PRIu32
-             ", slips -%" PRIu32 "/+%" PRIu32 " | encoded %" PRIu32 " ms | media dropped %" PRIu32 ", rejected %" PRIu32
+             "heap free %u min %u largest %u, most used %u of %u | stack free: decoder %u, host %u | codec %s %" PRIu32
+             " B | output %" PRIu32 "/%" PRIu32 " ms (target %" PRIu32 ") %s | vol %u | underruns %" PRIu32 ", clock %+" PRId32 " ppm, slips -%" PRIu32 "/+%" PRIu32 " | encoded %" PRIu32 " ms | media lost %" PRIu32 ", skipped %" PRIu32 " ms, dropped %" PRIu32 ", rejected %" PRIu32
              " | decoder busy %u%%",
              (unsigned)heap_caps_get_free_size(caps), (unsigned)heap_caps_get_minimum_free_size(caps),
-             (unsigned)heap_caps_get_largest_free_block(caps), decoder ? (unsigned)uxTaskGetStackHighWaterMark(decoder) : 0u,
-             writer ? (unsigned)uxTaskGetStackHighWaterMark(writer) : 0u, (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             largest_block(caps),
+             (unsigned)(heap_caps_get_total_size(caps) - heap_caps_get_minimum_free_size(caps)), (unsigned)heap_caps_get_total_size(caps), decoder ? (unsigned)uxTaskGetStackHighWaterMark(decoder) : 0u,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL),
              a2dp_sink_codec_label(), a2dp_sink_codec_bytes(), s.level_frames * 1000u / rate,
              s.capacity_frames * 1000u / rate, s.target_frames * 1000u / rate, s.playing ? "playing" : "idle",
-             s.volume, s.underruns, s.dropped_frames, s.repeated_frames, s.queued_frames * 1000u / rate,
-             a2dp_sink_media_dropped(), a2dp_sink_media_rejected(), busy_pct);
+             s.volume, s.underruns, s.clock_ppm, s.dropped_frames, s.repeated_frames, s.queued_frames * 1000u / rate,
+             a2dp_sink_media_lost(), a2dp_sink_media_skipped_ms(), a2dp_sink_media_dropped(), a2dp_sink_media_rejected(), busy_pct);
 }
 
 /* ------------------------------------------------- VHCI transport (as probe_main.c) */
@@ -117,12 +149,19 @@ static void wake_owner(void) {
     }
 }
 static void send_available(void) {
+    const bool credits = atomic_load_explicit(&credits_in_flight, memory_order_relaxed);
     atomic_store_explicit(&vhci_tx_inflight, false, memory_order_release);
+    if (credits && atomic_load_explicit(&batching, memory_order_acquire)) return; /* nothing waits for this one */
     wake_owner();
 }
 static int receive_packet(uint8_t *data, uint16_t size) {
     /* No allocation, logging or waiting here: copy into the host ingress queue. */
-    (void)dbt_runtime_receive(&runtime, data, size);
+    static unsigned gathered; /* this task only */
+    const bool ok = dbt_runtime_receive(&runtime, data, size) == DBT_OK;
+    if (ok && data[0] == DBT_H4_ACL && size >= BATCH_MIN_BYTES && atomic_load_explicit(&batching, memory_order_acquire) &&
+        ++gathered < BATCH_PACKETS)
+        return 0;
+    gathered = 0;
     wake_owner();
     return 0;
 }
@@ -133,6 +172,7 @@ static bool transport_ready(void *context) {
 }
 static bool transport_send(void *context, uint8_t *data, uint16_t size) {
     if (!transport_ready(context)) return false;
+    atomic_store_explicit(&credits_in_flight, data[0] == DBT_H4_COMMAND && data[1] == 0x35 && data[2] == 0x0c, memory_order_relaxed);
     atomic_store_explicit(&vhci_tx_inflight, true, memory_order_release); /* completion may race the call */
     esp_vhci_host_send_packet(data, size);
     return true;
@@ -201,6 +241,8 @@ static void log_link_event(const dbt_hci_packet_t *packet) {
 }
 static void observe(void *context, const dbt_hci_packet_t *packet) {
     (void)context;
+    /* 0x13 = Number Of Completed Packets, which the runtime handles by itself */
+    if (packet->type == DBT_H4_EVENT && packet->event != 0x13) atomic_store_explicit(&attention, true, memory_order_relaxed);
     if (packet->type != DBT_H4_EVENT || gap.state == DBT_GAP_IDLE) return;
     log_link_event(packet);
     dbt_result_t owned = bt_security_receive(packet, now_ms());
@@ -215,6 +257,7 @@ static void observe(void *context, const dbt_hci_packet_t *packet) {
 static void profile_channel(void *context, dbt_channel_event_t event, const dbt_channel_t *channel,
                             dbt_channel_reason_t reason, uint16_t result) {
     (void)context;
+    atomic_store_explicit(&attention, true, memory_order_relaxed);
     bt_sdp_event(event, channel);
     sink_avrcp_event(event, channel);
     a2dp_sink_event(event, channel, reason, result);
@@ -224,6 +267,7 @@ static bool profile_accept(void *context, const dbt_link_t *link, uint16_t psm) 
 }
 static void profile_data(void *context, const dbt_channel_t *channel, const uint8_t *data, uint16_t size) {
     (void)context;
+    const uint32_t media = a2dp_sink_media_count();
     switch (channel->psm) {
     case 0x19:
         a2dp_sink_receive(channel, data, size);
@@ -238,6 +282,7 @@ static void profile_data(void *context, const dbt_channel_t *channel, const uint
         (void)dbt_channels_request_close(&runtime.channels, channel);
         break;
     }
+    if (media == a2dp_sink_media_count()) atomic_store_explicit(&attention, true, memory_order_relaxed);
 }
 static dbt_result_t avrcp_volume(void *context, uint8_t volume) {
     (void)context;
@@ -294,6 +339,7 @@ void app_main(void) {
     vTaskPrioritySet(owner, PURE_SINK_HOST_PRIORITY);
     ESP_LOGI(TAG, "%s: pure A2DP sink on the native_bt host", DEVICE_NAME);
     pure_sink_heap_log("boot");
+    heap_watch_restart();
 
     /* NVS holds the Classic bonds (namespace native_bonds). */
     esp_err_t err = nvs_flash_init();
@@ -303,7 +349,7 @@ void app_main(void) {
     }
     if (err != ESP_OK) park("NVS");
 
-    /* Allocate the PCM ring first, while the heap is unfragmented. */
+    /* The I2S channel comes first: its DMA buffers stay below everything a stream allocates. */
     if (audio_out_init() != ESP_OK) park("audio output");
     audio_out_set_volume(INITIAL_VOLUME);
 
@@ -319,6 +365,11 @@ void app_main(void) {
     hooks.channels.data = profile_data;
     hooks.channels.accept = profile_accept;
     if (dbt_runtime_init(&runtime, transport, hooks, L2CAP_RX_MAX, 2000) != DBT_OK) park("runtime");
+    /* The receive queue: free instruction RAM (32-bit accesses only), taken before the packet queues of the codecs. */
+    uint32_t *ingress = heap_caps_malloc(DBT_QUEUE_BYTES, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+    if (!ingress) ingress = heap_caps_malloc(DBT_QUEUE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!ingress) park("receive queue");
+    dbt_queue_use_words(&runtime.host.ingress, ingress);
 
     dbt_gap_config_t gap_config = {
         .name = DEVICE_NAME,
@@ -358,9 +409,19 @@ void app_main(void) {
     uint8_t scan_seen = 0xff, key_pending = 0;
     uint32_t window_until = 0, key_release_at = 0, restart_at = 0, next_heap_log = now_ms() + HEAP_LOG_IDLE_MS;
 
+    uint32_t full_at = 0;
     for (;;) {
         uint32_t now = now_ms();
         dbt_runtime_poll(&runtime, now, 8, 8);
+        if (!atomic_load_explicit(&attention, memory_order_acquire) && !due(now, full_at)) {
+            if (dbt_runtime_wait_ms(&runtime, now) == 0) continue;
+            uint32_t rest = until(now, full_at);
+            if (rest > BATCH_MS && atomic_load_explicit(&batching, memory_order_relaxed)) rest = BATCH_MS;
+            TickType_t nap = pdMS_TO_TICKS(rest);
+            (void)ulTaskNotifyTake(pdTRUE, nap ? nap : 1);
+            continue;
+        }
+        atomic_store_explicit(&attention, false, memory_order_release);
 
         if (runtime.ready && !rx_flow_started) {
             rx_flow_started = true;
@@ -498,7 +559,15 @@ void app_main(void) {
             uint32_t elapsed = now_ms() - t;
             if (wait != UINT32_MAX) wait = elapsed >= wait ? 0 : wait - elapsed;
         }
-        if (wait == 0) continue;
+        if (wait == 0) {
+            atomic_store_explicit(&attention, true, memory_order_relaxed);
+            continue;
+        }
+        full_at = now + (wait < FULL_ROUND_MS ? wait : FULL_ROUND_MS);
+        streaming = a2dp_sink_streaming();
+        atomic_store_explicit(&batching, streaming, memory_order_release);
+        if (!streaming) atomic_store_explicit(&attention, true, memory_order_relaxed); /* no audio: every wakeup counts */
+        else if (wait > BATCH_MS) wait = BATCH_MS;
         TickType_t ticks = portMAX_DELAY;
         if (wait != UINT32_MAX) {
             ticks = pdMS_TO_TICKS(wait);

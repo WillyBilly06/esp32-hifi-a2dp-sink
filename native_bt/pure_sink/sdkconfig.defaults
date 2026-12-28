@@ -14,12 +14,13 @@ CONFIG_BTDM_CTRL_BLE_MAX_CONN=1
 CONFIG_BTDM_CTRL_BR_EDR_MAX_ACL_CONN=1
 CONFIG_BTDM_CTRL_BR_EDR_MAX_SYNC_CONN=0
 # CONFIG_BTDM_CTRL_MODEM_SLEEP is not set
-CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+# No Wi-Fi here: nothing to share the radio with.
+# CONFIG_ESP_COEX_SW_COEXIST_ENABLE is not set
 
-# Core 1: controller + host owner + I2S writer. Core 0: codec decoder.
+# Core 1: controller + host owner. Core 0: the decoder, which also writes the output.
 CONFIG_BTDM_CTRL_PINNED_TO_CORE_1=y
 CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4608
 CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y
 CONFIG_FREERTOS_TIMER_TASK_AFFINITY_CPU1=y
 CONFIG_FREERTOS_HZ=1000
@@ -38,6 +39,9 @@ CONFIG_I2S_ISR_IRAM_SAFE=y
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+# Four data lines: everything runs from flash, so a cache miss costs about half. The boot loader stays with two lines if the chip
+# refuses; for a module without all four lines wired use CONFIG_ESPTOOLPY_FLASHMODE_DIO=y.
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_OFFSET=0x8000
@@ -50,3 +54,10 @@ CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_0=y
 CONFIG_ESP_CONSOLE_UART_TX_GPIO=1
 CONFIG_ESP_CONSOLE_UART_RX_GPIO=3
 CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
+
+# RAM. The allocator runs from flash: the instruction RAM it leaves holds the packet and receive queues.
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
+# BLE scanning remembers 20 devices instead of 100; advertising and connections are not affected.
+CONFIG_BTDM_SCAN_DUPL_CACHE_SIZE=20
+# Timer callbacks here only wake tasks (0.5 KB used).
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=2560

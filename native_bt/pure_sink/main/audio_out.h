@@ -1,7 +1,6 @@
 #ifndef PURE_SINK_AUDIO_OUT_H
 #define PURE_SINK_AUDIO_OUT_H
-/* Pure playback output: one PCM ring buffer and one I2S writer task.
- * Producer = decoder task (codec worker hooks), consumer = I2S writer task. */
+/* Pure playback output: the decoder task (codec worker hooks) writes straight into the DMA buffers of the I2S. */
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
@@ -14,35 +13,35 @@
 #define AUDIO_OUT_GPIO_WS 25
 #define AUDIO_OUT_GPIO_DATA 26
 
-/* Audio buffered (encoded queue + PCM ring + I2S DMA) when playback starts or
- * resumes after an underrun; also the output latency reported to the phone.
- * Bluetooth gaps up to about this long play through without an underrun. */
-#define AUDIO_OUT_BUFFER_MS 150u
+/* Audio buffered (encoded queue + DMA buffers) when playback starts or resumes after an underrun; also the output latency reported to the
+ * phone. Bluetooth gaps up to about this long play through without an underrun. */
+#define AUDIO_OUT_BUFFER_MS 180u
 
 typedef struct {
     uint32_t rate, level_frames, capacity_frames, target_frames, queued_frames;
-    uint32_t underruns, dropped_frames, repeated_frames, write_errors;
+    uint32_t underruns, dropped_frames, repeated_frames;
+    int32_t clock_ppm; /* tuning of the audio clock that follows the phone */
     uint8_t channels, sample_bytes, volume;
     bool playing;
 } audio_out_stats_t;
 
-/* Startup, before the Bluetooth controller: allocates the PCM ring (largest
- * block that fits from 64 KB down) and starts the I2S writer pinned to core 1. */
+/* Startup, before the Bluetooth controller: creates the I2S channel with its DMA buffers. The interrupt runs on the calling core. */
 esp_err_t audio_out_init(void);
-/* The task woken when ring space frees up after audio_out_pcm returned BUSY. */
+/* The decoder task, woken when there is room again after audio_out_pcm returned BUSY. */
 void audio_out_set_producer(TaskHandle_t task);
-/* Optional: returns the encoded audio queued ahead of the decoder, in output
- * frames (0 if unknown). Called from the writer task; must be thread safe. */
+/* Optional: returns the encoded audio queued ahead of the decoder, in output frames (0 if unknown). Called from the decoder task. */
 void audio_out_set_encoded_probe(uint32_t (*probe)(void));
-/* Decoder task only (codec worker stream hook). Nonblocking. */
+
+/* The next three: decoder task only. */
 dbt_result_t audio_out_stream(bool start, uint32_t rate, uint8_t channels, uint8_t sample_bytes);
-/* Decoder task only (codec worker pcm hook): OK = all frames copied,
- * BUSY = nothing copied, retry after the writer wakes the producer. */
+/* OK = all frames copied, BUSY = nothing copied, try again after the next wakeup. At most 1440 frames. */
 dbt_result_t audio_out_pcm(const void *samples, uint16_t frames, uint32_t rate, uint8_t channels, uint8_t sample_bytes);
+/* In every round of the task; true = call again within about 20 ms (a start that waits for more audio, or the end of a stream). */
+bool audio_out_poll(void);
+
 /* AVRCP absolute volume 0..127 (any task). */
 void audio_out_set_volume(uint8_t volume);
-/* Approximate output latency (ring target + DMA) for AVDTP delay reports. */
+/* Approximate output latency for AVDTP delay reports. */
 uint16_t audio_out_delay_100us(uint32_t rate);
 void audio_out_stats(audio_out_stats_t *stats);
-TaskHandle_t audio_out_task(void);
 #endif

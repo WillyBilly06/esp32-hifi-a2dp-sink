@@ -20,9 +20,15 @@ uint16_t a2dp_sink_rx_credit_window(void);
 uint16_t a2dp_sink_rx_credit_limit(void *context, const dbt_link_t *link, uint16_t pending, uint16_t window);
 bool a2dp_sink_connected(void);
 bool a2dp_sink_streaming(void);
+/* Media packets received since boot (host task): tells audio from signalling on the same channel type. */
+uint32_t a2dp_sink_media_count(void);
 uint32_t a2dp_sink_codec_bytes(void);
 /* Media packets the AVDTP layer rejected (bad framing) since boot. */
 uint32_t a2dp_sink_media_rejected(void);
+/* Packets missing in the phone's RTP sequence numbers: it dropped them before sending (weak link). Host task. */
+uint32_t a2dp_sink_media_lost(void);
+/* Audio the phone left out before numbering its packets, from the RTP time stamps (LHDC, LDAC). Host task. */
+uint32_t a2dp_sink_media_skipped_ms(void);
 /* Encoded packets dropped because the decoder queue was full, since boot. */
 uint32_t a2dp_sink_media_dropped(void);
 /* Cumulative decoder-task time spent in the codec worker (us, wraps). */
