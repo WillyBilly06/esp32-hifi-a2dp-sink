@@ -192,24 +192,44 @@ static unsigned root(opus_uint32 x)                    /* integer part of the sq
 
 /* ------------------------------------------------------------------ pulses */
 
-/* celt_tables_t.pulses for n places and k pulses in any order */
-#define U(n, k) (rows[IMIN(n, k)][IMAX(n, k)])
+/* U(n, k) = celt_tables_t.pulses[min][max] is in the table from min = 3; U(n, 2) = 2 n - 1, U(n, 1) = 1, U(n, 0) = 0.
+ * codewords: U(n, k) + U(n, k + 1). n >= 2, k >= 1 */
+static opus_uint32 codewords(int n, int k, const opus_uint32 *const *rows)
+{
+   if (k < 3) return k == 1 ? 2 * (opus_uint32)n : 2 * (opus_uint32)(n * n);
+   if (n == 2) return 4 * (opus_uint32)k;
+   return n <= k ? rows[n][k] + rows[n][k + 1] : rows[k][n] + rows[k + 1][n];
+}
+
+/* Takes k down to the largest one with U(n, k) <= index and returns that U. n > 2, k > 1 */
+static inline opus_uint32 fewer(int *k, int n, opus_uint32 index, const opus_uint32 *const *rows)
+{
+   int j = *k;
+   opus_uint32 p;
+   while (--j > 2) {
+      p = rows[j][n];
+      if (p <= index) { *k = j; return p; }
+   }
+   p = 2 * (opus_uint32)n - 1;
+   if (j == 2 && p <= index) { *k = 2; return p; }
+   return (opus_uint32)(*k = index != 0);
+}
 
 /* Writes the index-th combination of k pulses in n places; returns the sum of the squares. n >= 2, k >= 1. */
 static opus_uint32 place_pulses(celt_norm *y, int n, int k, opus_uint32 index, const opus_uint32 *const *rows)
 {
-   opus_uint32 p, yy = 0;
+   opus_uint32 p, q, yy = 0;
    while (n > 2) {
+      const int k0 = k;
+      int s, v;
       if (k >= n) {                                    /* many pulses */
          const opus_uint32 *const row = rows[n];
-         const int k0 = k;
-         int s, v;
          p = row[k + 1];
          s = -(index >= p);
          index -= p & (opus_uint32)s;
          if (row[n] > index) {
             k = n;
-            do p = rows[--k][n]; while (p > index);
+            p = fewer(&k, n, index, rows);
          } else {                                      /* largest k with row[k] <= index; row[n] is one */
             int step;
             while (k - 8 >= n && row[k - 8] > index) k -= 8;
@@ -217,36 +237,46 @@ static opus_uint32 place_pulses(celt_norm *y, int n, int k, opus_uint32 index, c
             p = row[k];
             if (p > index) p = row[--k];
          }
-         index -= p;
-         v = k0 - k;
-         yy += (opus_uint32)(v * v);
-         *y++ = (celt_norm)((v + s) ^ s);
-         n--;
-      } else {                                         /* many places */
-         const opus_uint32 *low = rows[k] + n, *high = rows[k + 1] + n;
-         opus_uint32 q;
-         for (;;) {
-            p = *low;
-            q = *high;
-            if (index < p || index >= q) break;
-            index -= p;
-            *y++ = 0;
-            low--; high--;
-            if (--n == 2 || k >= n) break;
+      } else if (k > 1) {                              /* many places */
+         const opus_uint32 *high = rows[k + 1] + n;
+         if (k > 2) {
+            const opus_uint32 *low = rows[k] + n;
+            for (;;) {
+               p = *low--;
+               q = *high--;
+               if (index < p || index >= q) break;
+               index -= p;
+               *y++ = 0;
+               if (--n == k) goto next;
+            }
+         } else {
+            p = 2 * (opus_uint32)n - 1;
+            for (;;) {
+               q = *high--;
+               if (index < p || index >= q) break;
+               index -= p;
+               p -= 2;
+               *y++ = 0;
+               if (--n == 2) goto next;
+            }
          }
-         if (n > 2 && k < n && (index < p || index >= q)) {
-            const int k0 = k;
-            const int s = -(index >= q);
-            int v;
-            index -= q & (opus_uint32)s;
-            do p = rows[--k][n]; while (p > index);
-            index -= p;
-            v = k0 - k;
-            yy += (opus_uint32)(v * v);
-            *y++ = (celt_norm)((v + s) ^ s);
-            n--;
+         s = -(index >= q);
+         index -= q & (opus_uint32)s;
+         p = fewer(&k, n, index, rows);
+      } else {                                         /* the last pulse: n places upwards for +1, then downwards for -1 */
+         for (v = 0; v < n; v++) y[v] = 0;
+         if (k) {
+            if (index < (opus_uint32)n) y[index] = 1;
+            else y[2 * (opus_uint32)n - 1 - index] = -1;
          }
+         return yy + (opus_uint32)k;
       }
+      index -= p;
+      v = k0 - k;
+      yy += (opus_uint32)(v * v);
+      *y++ = (celt_norm)((v + s) ^ s);
+      n--;
+   next:;
    }
    {
       const int k0 = k;
@@ -295,8 +325,7 @@ static void set_norm(celt_norm *X, int N, opus_val32 energy, opus_val16 gain)
 
 static unsigned decode_pulse_band(celt_norm *X, int N, int K, int spread, int B, ec_dec *d, opus_val16 gain, const opus_uint32 *const *rows)
 {
-   const opus_uint32 total = U(N, K) + U(N, K + 1);
-   const opus_uint32 yy = place_pulses(X, N, K, decode_uint(d, total), rows);
+   const opus_uint32 yy = place_pulses(X, N, K, decode_uint(d, codewords(N, K, rows)), rows);
    unsigned mask = 1;
    if (B > 1) {
       const int N0 = (int)((unsigned)N / (unsigned)B);

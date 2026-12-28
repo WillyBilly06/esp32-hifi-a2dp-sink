@@ -56,12 +56,12 @@ typedef struct {
     const short *logN;        /* 22 */
     const short *cache_index; /* 5*22 */
     const unsigned char *cache_bits;
-    const uint32_t *pulse_rows[15]; /* number of codewords for n values and k pulses, see ssc_cwrs_rows() */
+    const uint32_t *pulse_rows[15]; /* number of codewords for n values and k pulses, from n = 3, see ssc_cwrs_rows() */
 } ssc_band_mode;
 
 /* Pulse decoder (ssc_cwrs.c). Its table is read at random for every band: ssc_cwrs_rows() copies it to RAM (SSC_CWRS_BYTES), from flash
  * it would compete with the code for the cache. ssc_cwrs_decode_pulses() returns the sum of the squares. */
-#define SSC_CWRS_BYTES (1272 * 4)
+#define SSC_CWRS_BYTES (747 * 4)
 void ssc_cwrs_rows(const uint32_t **rows, uint32_t *copy);
 uint32_t ssc_cwrs_decode_pulses(int32_t *y, int n, int k, ec_dec *ec, const uint32_t *const *rows);
 

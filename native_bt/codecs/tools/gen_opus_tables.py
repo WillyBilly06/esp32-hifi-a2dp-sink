@@ -24,15 +24,16 @@ last = [176, 176, 176, 176, 176, 176, 96, 54, 37, 28, 24, 19, 18, 16, 14]; U = {
 for n in range(15):
     for k in range(177):
         U[n, k] = (1 if k == 0 else 0) if n == 0 else 0 if k == 0 else U[n - 1, k] + U[n, k - 1] + U[n - 1, k - 1]
-v = []; at = []
-for n in range(15): at.append(len(v) - n); v += [U[n, k] for k in range(n, last[n] + 1)]
+for k in range(1, 177): assert (U[0, k], U[1, k], U[2, max(k, 2)]) == (0, 1, 2 * max(k, 2) - 1)      # not in the table
+v = [0, 0, 0]; at = []
+for n in range(3, 15): at.append(len(v) - n); v += [U[n, k] for k in range(n, last[n] + 1)]
 assert max(v) < 2 ** 32
 body = ',\n'.join('   ' + ', '.join(f'{x}u' for x in v[i:i + 12]) for i in range(0, len(v), 12))
-o.append(f'/* U(n, k), k = n .. {last} */\nstatic const opus_uint32 pvq[{len(v)}] = {{\n{body}\n}};\n')
-o.append('const celt_tables_t celt_flash_tables = {{rot480, rot240, rot120, rot60}, {rev480, rev240, rev120, rev60}, tw5, tw3, tw4,\n   {' + ', '.join(f'pvq + {a}' for a in at) + '}};\n')
+o.append(f'/* U(n, k), n = 3 .. 14, k = n .. {last[3:]} */\nstatic const opus_uint32 pvq[{len(v)}] = {{\n{body}\n}};\n')
+o.append('const celt_tables_t celt_flash_tables = {{rot480, rot240, rot120, rot60}, {rev480, rev240, rev120, rev60}, tw5, tw3, tw4,\n   {0, 0, 0, ' + ', '.join(f'pvq + {a}' for a in at) + '}};\n')
 open(sys.argv[2], 'w', newline='\n').write('\n'.join(o))
 if len(sys.argv) > 3:       # check against libopus' cwrs.c
     s = open(sys.argv[3]).read(); s = re.sub(r'#if defined\(CUSTOM_MODES\).*?(?:#else(.*?))?#endif', lambda m: m[1] or '', s, flags=re.S)
     ref = [int(x) for x in re.findall(r'\d+', re.sub(r'/\*.*?\*/', '', re.search(r'CELT_PVQ_U_DATA\[\d+\]=\{(.*?)\};', s, re.S)[1]).replace('U', ''))]
     rows = [int(x) for x in re.findall(r'CELT_PVQ_U_DATA\+\s*(\d+)', re.search(r'CELT_PVQ_U_ROW\[15\]=\{(.*?)\};', s, re.S)[1])]
-    print('codebook table', 'equal' if ref == v else 'DIFFERENT', len(ref), len(v), 'rows', rows == at)
+    print('codebook table', 'equal' if ref[rows[3] + 3:] == v[3:] else 'DIFFERENT', len(ref), len(v), 'rows', [x - rows[3] for x in rows[3:]] == at)
