@@ -2,9 +2,7 @@
 #define DBT_OPUS_SCRATCH_OVERRIDE_H
 /* Force-include for every Opus translation unit in the selected build. */
 #include "dbt_opus_scratch.h"
-#ifdef DBT_OPUS_GUARDED_API
-#define opus_decode dbt_opus_arena_decode
-#endif
+#include "dbt_opus_mult.h"
 #define STACK_ALLOC_H
 #define VARDECL(type, var) type *var
 #define ALLOC(var, count, type) ((var) = (type *)dbt_opus_scratch_push((size_t)(count), sizeof(type), _Alignof(type)))

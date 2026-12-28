@@ -25,8 +25,11 @@ enum { DBT_OPUS_SCRATCH_OK = 0, DBT_OPUS_SCRATCH_BUSY = -100,
 int dbt_opus_scratch_init(dbt_opus_scratch *, size_t, dbt_opus_alloc_fn, dbt_opus_free_fn);
 /* Borrowed storage belongs to the containing active-codec allocation. */
 int dbt_opus_scratch_bind(dbt_opus_scratch *, void *, size_t);
+/* Largest need: a stereo CELT frame of 20 ms (3840 bytes of spectrum, 2496 for the bands that are copied upwards, 352 for reordering them)
+ * next to 5 ms of output for a change between speech and music: 7648 bytes, or 7168 with one output channel. Speech frames and concealed
+ * frames stay below 7.4 KB. */
 static inline size_t dbt_opus_scratch_capacity(unsigned channels) {
-    return channels == 1 ? 12288u : channels == 2 ? 16384u : 0u;
+    return channels == 1 ? 7296u : channels == 2 ? 7776u : 0u;
 }
 int dbt_opus_scratch_destroy(dbt_opus_scratch *);
 /* work_result is valid only on OK. reset must invalidate partial decoder output/state. */

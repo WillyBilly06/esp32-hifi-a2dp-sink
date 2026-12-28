@@ -1,14 +1,14 @@
 #include "dbt_opus.h"
-#include "opus.h"
-#include "scratch/dbt_opus_guarded_api.h"
+#include "opus_dec.h"
 #include "scratch/dbt_opus_scratch.h"
 #include <string.h>
 
 _Static_assert(DBT_OPUS_FRAGMENT_LIMIT<=UINT16_MAX,"Opus fragment size must fit its bounded cursor");
 
 typedef struct {
-  OpusDecoder *codec;
+  dbt_opus_decoder *codec;
   uint8_t *allocation;
+  uint8_t *speech; /* second allocation, made for the first packet with speech coding */
   dbt_opus_scratch scratch;
   bool usable,pending_pcm;
   uint8_t *fragment;
@@ -131,8 +131,7 @@ static void clear_fragment(dbt_codec_decoder_t *d) {
   opus_state_t *s = d->state;
   if (!s)
     return;
-  /* Storage belongs to this codec instance. Discard only the partial packet;
-   * expiry/reset/media never allocate, grow or release its working buffer. */
+  /* Storage belongs to this codec instance. Discard only the partial packet. */
   s->fragment_size = 0;
   s->remaining = 0;
 }
@@ -141,7 +140,11 @@ static void close_decoder(dbt_codec_decoder_t *d) {
     return;
   clear_fragment(d);
   opus_state_t *s=d->state;
+#ifdef DBT_OPUS_SCRATCH_TRACE
+  DBT_OPUS_SCRATCH_TRACE(s->scratch.peak, d->config.channels, d->config.samples);
+#endif
   if(s->fragment)dbt_codec_release(d,s->fragment);
+  if(s->speech)dbt_codec_release(d,s->speech);
   dbt_codec_release(d,s->allocation);
   d->state = 0;
 }
@@ -152,8 +155,9 @@ static dbt_result_t reset_decoder(dbt_codec_decoder_t *d) {
   clear_fragment(d);
   s->pending_pcm = false;
   s->sequence_valid = false;
-  s->usable = opus_decoder_ctl(s->codec, OPUS_RESET_STATE) == OPUS_OK;
-  return s->usable ? DBT_OK : DBT_INVALID;
+  dbt_opus_dec_reset(s->codec);
+  s->usable = true;
+  return DBT_OK;
 }
 static dbt_result_t open_decoder(dbt_codec_decoder_t *d) {
   dbt_codec_config_t c;
@@ -161,7 +165,7 @@ static dbt_result_t open_decoder(dbt_codec_decoder_t *d) {
       c.rate != d->config.rate || c.channels != d->config.channels ||
       c.samples != d->config.samples || d->config.sample_bytes != 2)
     return DBT_INVALID;
-  int size = opus_decoder_get_size(c.channels);
+  int size = dbt_opus_dec_size(c.channels, c.samples);
   if (size <= 0)
     return DBT_INVALID;
   uint32_t codec_bytes = align8((uint32_t)size);
@@ -179,15 +183,11 @@ static dbt_result_t open_decoder(dbt_codec_decoder_t *d) {
   s->allocation = allocation;
   d->state = s;
   s->codec_bytes = codec_bytes;
-  s->codec = (OpusDecoder *)workspace(s);
-  /* Separate cold allocation preserves the main workspace largest-block need.
-   * Reserving the existing maximum here removes allocator work from ingress. */
-  s->fragment = dbt_codec_allocate(d,DBT_OPUS_FRAGMENT_LIMIT);
-  if(!s->fragment)return DBT_NO_SPACE;
+  s->codec = (dbt_opus_decoder *)workspace(s);
   if (dbt_opus_scratch_bind(&s->scratch, (uint8_t *)pcm(s) + pcm_bytes,
                             scratch_bytes) != DBT_OPUS_SCRATCH_OK)
     return DBT_INVALID;
-  s->usable = opus_decoder_init(s->codec, 48000, c.channels) == OPUS_OK;
+  s->usable = dbt_opus_dec_init(s->codec, c.channels, c.samples) == OPUS_OK;
   return s->usable ? DBT_OK : DBT_INVALID;
 }
 typedef struct {
@@ -199,8 +199,8 @@ static int run_decode(void *opaque) {
   opus_job_t *job = opaque;
   dbt_codec_decoder_t *d = job->decoder;
   opus_state_t *s = d->state;
-  return dbt_opus_arena_decode(s->codec, job->packet, job->bytes, pcm(s),
-                               d->config.samples, 0);
+  return dbt_opus_dec_decode(s->codec, job->packet, job->bytes, pcm(s),
+                             d->config.samples);
 }
 static int recover_decode(void *opaque) {
   opus_job_t *job = opaque;
@@ -210,8 +210,9 @@ static int recover_decode(void *opaque) {
   unsigned size = (unsigned)d->config.samples * d->config.channels * 2u;
   for (unsigned i = 0; i < size; ++i)
     out[i] = 0;
-  s->usable = opus_decoder_ctl(s->codec, OPUS_RESET_STATE) == OPUS_OK;
-  return s->usable ? 0 : -1;
+  dbt_opus_dec_reset(s->codec);
+  s->usable = true;
+  return 0;
 }
 static dbt_result_t decode(dbt_codec_decoder_t *d, const uint8_t *p,
                            uint16_t size, uint32_t timestamp) {
@@ -220,6 +221,13 @@ static dbt_result_t decode(dbt_codec_decoder_t *d, const uint8_t *p,
     return DBT_INVALID;
   if (opus_packet_get_nb_samples(p, size, 48000) != (int)d->config.samples)
     return DBT_INVALID;
+  if (dbt_opus_dec_needs_speech(s->codec, p)) {
+    /* Music never uses the speech layer; its state would be a quarter of the memory. */
+    s->speech = dbt_codec_allocate(d, (uint32_t)dbt_opus_dec_speech_size());
+    if (!s->speech)
+      return DBT_NO_SPACE;
+    dbt_opus_dec_speech(s->codec, s->speech);
+  }
   opus_job_t job = {d, p, size};
   int samples = 0;
   int result = dbt_opus_scratch_run(&s->scratch, run_decode, &job,
@@ -298,6 +306,11 @@ static dbt_result_t media(dbt_codec_decoder_t *d, const dbt_avdtp_media_t *p,
   if (needed > DBT_OPUS_FRAGMENT_LIMIT) {
     clear_fragment(d);
     return DBT_INVALID;
+  }
+  /* Most sources never split a packet: reserved with the first one that is, then kept. */
+  if (!s->fragment && !(s->fragment = dbt_codec_allocate(d, DBT_OPUS_FRAGMENT_LIMIT))) {
+    clear_fragment(d);
+    return DBT_NO_SPACE;
   }
   copy(s->fragment + s->fragment_size, data, size);
   s->fragment_size = (uint16_t)needed;
