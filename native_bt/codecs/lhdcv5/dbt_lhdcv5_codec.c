@@ -1,36 +1,23 @@
 #include "dbt_lhdcv5_codec.h"
-#ifdef DBT_LHDC_STAGE_PROFILE
-extern void dbt_lhdc_stage_live_begin(uint32_t,uint32_t);
-extern void dbt_lhdc_stage_live_end(void);
-#endif
 #include "dbt_lhdc_alloc.h"
 #include "lhdc_dec.h"
-#include "lhdc_dec_internal.h"
-#include "lhdc_entropy_dec.h"
-#include "lhdc_imdct.h"
-#include "lhdc_dec_slot.h"
-
-_Static_assert(LHDC_NSLOTS==1,"The native LHDC worker requires the single-slot sibling decoder");
 
 /* The encoded header carries a ten-bit count of 16-bit payload words.
  * Packet MTU and fragment assembly are separate limits from one frame. */
 #define LHDC_FRAME_MAX (1023u * 2u)
-_Static_assert(LHDC_DEC_MAX_FRAME_BYTES>=LHDC_FRAME_MAX,"LHDC decoder payload buffer is smaller than a valid encoded frame");
 typedef struct {
 #ifdef DBT_LHDC_QUALITY
     struct {uint32_t flags,peak_f32_bits,clipped_samples,generation;int32_t channel_result[2];} quality;
 #endif
     lhdc_decoder_t *codec;
-    uint32_t workspace_bytes,last_ssrc;
+    uint32_t last_ssrc,frame_index;
     uint16_t last_sequence;
     bool sequence_valid;
     const uint8_t *batch;
     uint32_t batch_timestamp;
     uint16_t batch_size,batch_pos,batch_index;
 } lhdc_state_t;
-/* Decoder caches are process-global. The audio product has one worker and
- * this binding prohibits two active owners. All cache allocations are charged
- * to that owner's hooks by the generated decoder units. */
+/* The decoder allocates through dbt_lhdc_mem_alloc(), which has no context argument: one active owner, charged for all blocks. */
 static dbt_codec_decoder_t *active;
 static bool allocation_failed;
 
@@ -136,33 +123,18 @@ uint8_t dbt_a2dp_lhdcv5_validate(const dbt_avdtp_endpoint_t *endpoint,const dbt_
     return minimum[(p[9]>>6)&3u]<minimum[(cap[9]>>6)&3u] || maximum[(p[9]>>4)&3u]>maximum[(cap[9]>>4)&3u]?0x29:0;
 }
 static uint8_t *workspace(lhdc_state_t *s){return (uint8_t *)s+align8(sizeof(*s));}
-static uint8_t *pcm(lhdc_state_t *s){
-#ifdef DBT_LHDC_KEEP_DEDICATED_PCM
-    return workspace(s)+s->workspace_bytes;
-#else
-    /* The single-slot decoder finishes both transforms and overlap-adds
-     * before emitting interleaved PCM. Its float sources are pcm_mid and
-     * ch_pcm (mdct_in), so mdct_out is dead during that final conversion.
-     * The worker fences every PCM loan before decoding/reset/close/reconfigure;
-     * the next transform may reuse this storage only after retirement. */
-    return (uint8_t *)s->codec->slot[0].mdct_out;
-#endif
-}
+/* The decoder builds the frame in place in its own output area. The worker fences every PCM loan before decoding, reset, close and
+ * reconfiguration, so the view stays valid until it is retired. */
+static uint8_t *pcm(lhdc_state_t *s){return (uint8_t *)lhdc_dec_output(s->codec);}
 static void close_decoder(dbt_codec_decoder_t *d){
     lhdc_state_t *s=d->state;if(!s)return;
-
-#ifdef DBT_LHDC_STAGE_PROFILE
-    dbt_lhdc_stage_live_end();
-#endif
     lhdc_dec_deinit((lhdc_decoder_t *)workspace(s));
-    lhdc_dec_free_slot_scratch();lhdc_entropy_free();lhdc_dec_free_window();
-    lhdc_imdct_free_480();lhdc_imdct_free_960();lhdc_imdct_free_1920();lhdc_imdct_free_cos();
     dbt_codec_release(d,s);d->state=0;if(active==d)active=0;
 }
 static dbt_result_t reset_decoder(dbt_codec_decoder_t *d){
     lhdc_state_t *s=d->state;if(!s || !s->codec)return DBT_INVALID;
     s->batch=0;s->batch_size=s->batch_pos=s->batch_index=0;
-    s->sequence_valid=false;lhdc_dec_reset(s->codec);return DBT_OK;
+    s->sequence_valid=false;s->frame_index=0;lhdc_dec_reset(s->codec);return DBT_OK;
 }
 static dbt_result_t open_decoder(dbt_codec_decoder_t *d){
     dbt_codec_config_t checked;
@@ -171,30 +143,16 @@ static dbt_result_t open_decoder(dbt_codec_decoder_t *d){
     if(active)return DBT_BUSY;
     size_t needed=lhdc_dec_get_workspace_size(checked.rate,5);if(!needed || needed>UINT32_MAX-8192u)return DBT_INVALID;
     uint32_t work=align8((uint32_t)needed),bytes=align8(sizeof(lhdc_state_t))+work;
-#ifdef DBT_LHDC_KEEP_DEDICATED_PCM
-    bytes+=(uint32_t)checked.samples*checked.channels*checked.sample_bytes;
-#endif
     lhdc_state_t *s=(lhdc_state_t *)dbt_codec_allocate(d,bytes);if(!s)return DBT_NO_SPACE;
-    zero(s,bytes);s->workspace_bytes=work;d->state=s;active=d;allocation_failed=false;
+    zero(s,bytes);d->state=s;active=d;allocation_failed=false;
     lhdc_dec_config_t c={(lhdc_dec_sample_rate_t)checked.rate,
         (lhdc_dec_bitdepth_t)((checked.cie[9]&7u)==4?16:(checked.cie[9]&7u)==2?24:32),
         LHDC_DEC_FRAME_5MS,2,LHDC_FRAME_MAX,0};
     s->codec=lhdc_dec_init(workspace(s),&c);
-    if(!s->codec || !dbt_lhdc_entropy_ready() || allocation_failed)return DBT_NO_SPACE;
-#ifndef DBT_LHDC_KEEP_DEDICATED_PCM
-    /* Parameters come from the configured CIE, never packet-controlled rate
-     * changes. Allocation is fixed until a worker-fenced reconfiguration.
-     * Both S16 and S32 stereo containers fit the M-float transform buffer. */
-    if(!pcm(s) || s->codec->alloc_mdct_size!=2*(int)checked.samples ||
-       (uint32_t)checked.samples*checked.channels*checked.sample_bytes>
-       (uint32_t)s->codec->alloc_mdct_size*sizeof(float))return DBT_INVALID;
-#endif
+    if(!s->codec || allocation_failed)return DBT_NO_SPACE;
 #ifdef DBT_LHDC_QUALITY
     if(++quality_serial==0)++quality_serial;
     s->quality.generation=quality_serial;
-#endif
-#ifdef DBT_LHDC_STAGE_PROFILE
-    dbt_lhdc_stage_live_begin(checked.rate,checked.sample_bytes);
 #endif
     return DBT_OK;
 }
@@ -213,11 +171,12 @@ static dbt_result_t resume(dbt_codec_decoder_t *d,uint32_t now){
 #ifdef DBT_LHDC_QUALITY
         s->quality.flags=s->quality.peak_f32_bits=s->quality.clipped_samples=0;
         s->quality.channel_result[0]=s->quality.channel_result[1]=0;
-        uint32_t frame_index=s->codec->frame_index;
+        uint32_t frame_index=s->frame_index;
 #endif
         lhdc_dec_ret_t r=lhdc_dec_decode_frame(s->codec,p+pos,expected,pcm(s),d->config.samples,&consumed,&generated,&info);
         bool valid=r==LHDC_DEC_OK && !allocation_failed && consumed==expected && generated==d->config.samples && info.samples_per_channel==generated &&
             info.channels==d->config.channels && info.sample_rate==d->config.rate && info.bit_depth==8u*d->config.sample_bytes && info.frame_duration_ms==5;
+        if(r==LHDC_DEC_OK)++s->frame_index;
 #ifdef DBT_LHDC_QUALITY
         if(allocation_failed)s->quality.flags|=DBT_LHDC_ALLOCATION_FAILED;
         if(r==LHDC_DEC_OK && !allocation_failed && !valid)s->quality.flags|=DBT_LHDC_FORMAT_MISMATCH;
