@@ -32,7 +32,8 @@ dbt_result_t dbt_aptx_configure(const uint8_t *p,uint16_t size,dbt_codec_config_
     unsigned rate=p[8]&0xf0u;
     if((rate!=0x10u && rate!=0x20u) || (p[8]&15u)!=2u)return DBT_UNSUPPORTED;
     dbt_codec_config_t c={0};c.rate=rate==0x10u?48000:44100;c.channels=2;c.samples=4;c.sample_bytes=4;c.cie_size=(uint8_t)size;
-    for(unsigned i=0;i<size;++i)c.cie[i]=p[i];*out=c;return DBT_OK;
+    for(unsigned i=0;i<size;++i)c.cie[i]=p[i];
+    *out=c;return DBT_OK;
 }
 uint8_t dbt_a2dp_aptx_validate(const dbt_avdtp_endpoint_t *endpoint,const dbt_avdtp_cap_t *codec){
     if(!endpoint || !codec || codec->category!=7 || !codec->data)return 0x18;

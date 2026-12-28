@@ -116,7 +116,7 @@ static __attribute__((noinline, cold)) int decode_frame(dbt_opus_decoder *st, co
    CELTDecoder *const celt = celt_of(st);
    const int channels = st->channels;
    int i, celt_ret = 0, size, mode, bandwidth, transition = 0, accumulate, redundancy = 0, redundancy_bytes = 0, celt_to_silk = 0;
-   opus_int16 *pcm_transition = NULL;
+   opus_int16 *pcm_transition = NULL, *add = NULL;     /* add: speech that still has to be added to pcm */
    VARDECL(opus_int16, before);
    VARDECL(opus_int16, pcm_silk);
    VARDECL(opus_int16, redundant);
@@ -175,7 +175,7 @@ static __attribute__((noinline, cold)) int decode_frame(dbt_opus_decoder *st, co
       int done = 0;
       if (!accumulate) {
          ALLOC(pcm_silk, IMAX(F10, frame_size) * channels, opus_int16);
-         to = pcm_silk;
+         to = add = pcm_silk;
       }
       if (st->prev_mode == MODE_CELT_ONLY) (void)silk_ResetDecoder(st->silk);
       st->control.payloadSize_ms = IMAX(10, 1000 * size / 48000);
@@ -232,7 +232,7 @@ static __attribute__((noinline, cold)) int decode_frame(dbt_opus_decoder *st, co
          (void)celt_decode_with_ec(celt, silence, 2, pcm, F2_5, NULL, accumulate);
       }
    }
-   if (mode != MODE_CELT_ONLY && !accumulate) for (i = 0; i < frame_size * channels; i++) pcm[i] = SAT16(ADD32(pcm[i], pcm_silk[i]));
+   if (add != NULL) for (i = 0; i < frame_size * channels; i++) pcm[i] = SAT16(ADD32(pcm[i], add[i]));
    if (redundancy && !celt_to_silk) {
       opus_int16 *const last = pcm + channels * (frame_size - F2_5);
       celt_dec_reset(celt);
