@@ -2,8 +2,8 @@
 
 The decoder in [`native_bt/codecs/lhdcv5/fast`](../native_bt/codecs/lhdcv5/fast) is the one of
 [LHDC-V5-Decoder](https://github.com/WillyBilly06/LHDC-V5-Decoder), with this firmware's output level. Its PCM is
-**bit-identical** to the first version of this firmware: compared on the ESP32 with 144 streams of all sample rates,
-bit depths and bitrates, plus sweeps, tones and noise, and on a PC with damaged packets.
+**bit-identical** to the first version of this firmware with the exact synthesis window (below): compared on the ESP32
+with 144 streams of all sample rates, bit depths and bitrates, and on a PC with damaged packets.
 
 ## Measured on the ESP32
 
@@ -31,6 +31,21 @@ takes 27 % of the decoder core.
   original ESP32 (`lhdc_loops_lx6.S`, `lhdc_fft_lx6.S`), with the same output.
 * **Everything runs from flash.** Nothing is in IRAM. A cache miss costs about 490 cycles, so the loops are small, lie
   next to each other, and the tables of the transform are copied to RAM while a stream is open.
+
+## The synthesis window
+
+The first version used a measured approximation of the window (slopes of 88, 176 and 352 samples). It left a distortion
+of -64 dB on every signal. The window of the encoder has slopes of 96, 192 and 384 samples:
+`w(i) = sin(pi/2 * sin^2(pi/2 * (i + 0.5) / slope))`. With it, the overlapping halves of two frames cancel exactly, and only
+the quantization of the encoder is left. Tones at -3 dBFS, streamed over Bluetooth from a phone with its own LHDC V5 encoder
+(24-bit, about 400 kbps), distortion and noise after decoding:
+
+| Tone | 48 kHz | 96 kHz | 192 kHz |
+|---|---|---|---|
+| 100 Hz | -63 → **-102 dB** | -63 → **-97 dB** | -63 → **-95 dB** |
+| 1 kHz | -64 → **-92 dB** | -65 → **-92 dB** | -64 → **-91 dB** |
+| 10 kHz | -64 → **-85 dB** | -64 → **-85 dB** | -64 → **-83 dB** |
+| 17 kHz | -64 → **-86 dB** | -64 → **-83 dB** | -64 → **-85 dB** |
 
 ## Memory
 
