@@ -7,7 +7,11 @@
 
 /* One controller-task producer, one host-task consumer. No borrowed RX data.
  * Caller input/output buffers must be disjoint from queue storage. */
+#ifdef DBT_QUEUE_WORDS
+#define DBT_QUEUE_BYTES 8192u /* five full-size packets: see dbt_queue_use_words */
+#else
 #define DBT_QUEUE_BYTES 4096u
+#endif
 #define DBT_MAX_H4_BYTES 1029u /* 1024-byte host ACL payload + H4/ACL header. */
 #define DBT_CONTROL_RESERVE_BYTES 520u
 
@@ -33,11 +37,22 @@ typedef struct {
     _Atomic uint32_t read;
     _Atomic uint32_t rejected;
     _Atomic uint32_t high_water;
+#ifdef DBT_QUEUE_WORDS
+    volatile uint32_t *words; /* DBT_QUEUE_BYTES of memory that takes aligned 32-bit accesses only, see dbt_queue_use_words */
+#else
     uint8_t bytes[DBT_QUEUE_BYTES];
+#endif
 } dbt_queue_t;
 
 /* Initialize before registering callbacks. Never reset a live queue. */
 void dbt_queue_init(dbt_queue_t *queue);
+#ifdef DBT_QUEUE_WORDS
+/* Storage for the ring, after init and before the first push; it must be aligned to 4 bytes and stay for good. Built this way the queue
+ * needs no byte-addressable memory: every record is a length word and whole payload words. */
+void dbt_queue_use_words(dbt_queue_t *queue, uint32_t *words);
+#endif
+/* Consumer only: overwrite and drop everything that has been published. */
+void dbt_queue_discard(dbt_queue_t *queue);
 dbt_result_t dbt_queue_push(dbt_queue_t *queue, const uint8_t *data,
                             uint16_t size, bool reserve_control);
 /* Clears consumed payload before publishing the read position. Normal media

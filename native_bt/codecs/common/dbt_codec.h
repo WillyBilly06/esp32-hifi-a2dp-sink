@@ -125,6 +125,7 @@ typedef struct {
      * nonblocking/transactional before product integration. */
     bool deferred_pcm;
     uint16_t pcm_chunk_frames; /* largest copied chunk; 0 = DBT_CODEC_PCM_CHUNK_FRAMES */
+    uint16_t pcm_stall_ms;     /* output blocked for this long is a fault; 0 = DBT_CODEC_PCM_STALL_MS */
     dbt_codec_stream_async_t async_stream;
     /* Optional bounded, nonblocking diagnostics. Called by host producer or
      * decoder consumer; the receiver must handle these two writers safely.
@@ -137,6 +138,12 @@ typedef struct {
      * low_water bounds fixed-slot capacity wakeups. Packed mode also wakes
      * when a sealed physical slab retires, independently of packet count. */
     dbt_codec_queue_t (*queue_policy)(void *context,const dbt_codec_config_t *config);
+    /* Optional memory for the packet queue that takes whole, aligned 32-bit accesses only (the ESP32's spare instruction RAM, used
+     * here for data). The packets then lie back to back, so the queue holds as many as fit, and the decoder gets each one as a copy in
+     * normal memory. NULL from allocate_words = none left: the queue goes to normal memory. Not used with packed queues. */
+    /* On entry *bytes is what the queue needs at least; the hook may give more (a multiple of 8) and says so there. */
+    uint8_t *(*allocate_words)(void *context,uint32_t *bytes);
+    void (*release_words)(void *context,uint8_t *bytes);
 } dbt_codec_worker_hooks_t;
 typedef struct {
     dbt_codec_worker_hooks_t hooks;
@@ -175,6 +182,12 @@ typedef struct {
     uint16_t input_sequence;
     bool input_clock_prev_wire;
     uint8_t *packet_storage;
+    /* Word-only queue: byte counters of the ring; each offset has one owner (host: write, worker: read). */
+    uint8_t *packet_copy;
+    _Atomic uint32_t words_written,words_read;
+    uint32_t words_write_at,words_read_at,copy_of,words_bytes;
+    bool words,copy_valid;
+    atomic_bool room_wanted;
     uint32_t binding,last_ssrc;
     uint16_t maximum_payload,stride,last_sequence;
     uint8_t depth,depth_limit,low_water;
@@ -212,6 +225,11 @@ dbt_result_t dbt_codec_worker_media(void *worker,const dbt_avdtp_media_t *packet
 /* Host receive-credit query: conservative count of full maximum-payload
  * admissions. Packed open-page tails never count as a full free slab. */
 uint16_t dbt_codec_worker_free_slots(const dbt_codec_worker_t *worker);
+/* The same for packets of at most `record` bytes (with their record header); differs only for a queue in word memory. */
+uint16_t dbt_codec_worker_free_packets(const dbt_codec_worker_t *worker,uint32_t record);
+/* Host only, for a queue in word memory: receive credits had to be held back, wake the owner after the next packet that leaves the
+ * queue. Without this the decoder does not wake the host at all. */
+void dbt_codec_worker_want_room(dbt_codec_worker_t *worker);
 dbt_result_t dbt_codec_worker_receipt(dbt_codec_worker_t *worker,dbt_codec_receipt_t *receipt);
 /* First service at most one accepted PCM-loan completion/cancellation so codec
  * teardown cannot overtake it. Then at most four control receipts and the

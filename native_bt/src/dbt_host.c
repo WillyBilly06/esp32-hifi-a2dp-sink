@@ -61,14 +61,7 @@ static void discard_ingress(dbt_host_t *host) {
         if (rc!=DBT_OK) {
             /* On a corrupt record, discard only the already-published range.
              * Producer-owned uncommitted bytes are never touched. */
-            uint32_t read=atomic_load_explicit(&host->ingress.read,memory_order_relaxed);
-            uint32_t written=atomic_load_explicit(&host->ingress.written,memory_order_acquire);
-            uint32_t used=written-read;
-            if (used<=DBT_QUEUE_BYTES) {
-                volatile uint8_t *bytes=host->ingress.bytes;
-                for(uint32_t j=0;j<used;j++) bytes[(read+j)&(DBT_QUEUE_BYTES-1u)]=0;
-                atomic_store_explicit(&host->ingress.read,written,memory_order_release);
-            }
+            dbt_queue_discard(&host->ingress);
             break;
         }
         wipe(host->rx_packet,size);

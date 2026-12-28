@@ -115,6 +115,7 @@ dbt_result_t dbt_codec_worker_init(dbt_codec_worker_t *w,dbt_codec_worker_hooks_
     w->depth=w->depth_limit=depth;w->low_water=(uint8_t)((depth+1u)/2u);
     atomic_init(&w->queue_layout,0);
     atomic_init(&w->media_page_written,0);atomic_init(&w->media_page_read,0);
+    atomic_init(&w->words_written,0);atomic_init(&w->words_read,0);
     atomic_init(&w->duration_input_frames,0);atomic_init(&w->duration_pcm_base,0);
     atomic_init(&w->duration_reject_base,0);atomic_init(&w->duration_epoch,0);
     atomic_init(&w->job_written,0);atomic_init(&w->job_read,0);atomic_init(&w->receipt_written,0);atomic_init(&w->receipt_read,0);
@@ -220,15 +221,55 @@ bool dbt_codec_worker_buffered_frames(const dbt_codec_worker_t *w,uint32_t *fram
        epoch!=atomic_load_explicit(&w->gate_epoch,memory_order_acquire))return false;
     *frames=buffered;return true;
 }
+static uint32_t pcm_stall_ms(const dbt_codec_worker_t *w){return w->hooks.pcm_stall_ms?w->hooks.pcm_stall_ms:DBT_CODEC_PCM_STALL_MS;}
 static uint16_t record_stride(uint16_t size){return (uint16_t)((sizeof(media_t)+size+7u)&~7u);}
 static void release_page(dbt_codec_worker_t *w){
     w->media_read_offset=0;
     atomic_store_explicit(&w->media_page_read,atomic_load_explicit(&w->media_page_read,memory_order_relaxed)+1u,memory_order_release);
     wake_owner(w);
 }
+/* Queue in word-only memory: a ring of records, each a media_t with its payload, rounded up to 8 bytes. A record never wraps: the rest
+ * of the ring is skipped instead. The word with sequence and size comes first; no size is 65535, so RECORD_SKIP is unmistakable. */
+#define RECORD_SKIP UINT32_MAX
+_Static_assert(offsetof(media_t,bytes)==16u && offsetof(media_t,sequence)==8u && offsetof(media_t,payload_type)==12u,"Record header layout");
+static volatile uint32_t *word_at(const dbt_codec_worker_t *w,uint32_t offset){return (volatile uint32_t *)(void *)(w->packet_storage+offset);}
+static bool words_put(dbt_codec_worker_t *w,const media_t *header,const uint8_t *payload){
+    const uint32_t ring=w->words_bytes,bytes=record_stride(header->size),size=header->size;
+    uint32_t at=w->words_write_at,skip=ring-at<bytes?ring-at:0,h[4];
+    const uint32_t written=atomic_load_explicit(&w->words_written,memory_order_relaxed);
+    if(written-atomic_load_explicit(&w->words_read,memory_order_acquire)+skip+bytes>ring)return false;
+    if(skip){*word_at(w,at)=RECORD_SKIP;at=0;}
+    memcpy(h,header,sizeof(h));
+    volatile uint32_t *to=word_at(w,at);
+    to[0]=h[2];to[1]=h[0];to[2]=h[1];to[3]=h[3];to+=4;
+    uint32_t i=0;
+    for(;i+4u<=size;i+=4u){uint32_t v;memcpy(&v,payload+i,4);*to++=v;}
+    if(i<size){uint32_t v=0;memcpy(&v,payload+i,size-i);*to=v;}
+    at+=bytes;w->words_write_at=at==ring?0:at;
+    atomic_store_explicit(&w->words_written,written+skip+bytes,memory_order_release);
+    return true;
+}
+static media_t *words_get(dbt_codec_worker_t *w,uint32_t read){
+    media_t *slot=(media_t *)(void *)w->packet_copy;
+    if(w->copy_valid && w->copy_of==read)return slot;
+    const uint32_t ring=w->words_bytes;
+    uint32_t at=w->words_read_at,skip=0;
+    if(*word_at(w,at)==RECORD_SKIP){skip=ring-at;at=0;}
+    volatile const uint32_t *from=word_at(w,at);
+    uint32_t h[4]={from[1],from[2],from[0],from[3]};
+    memcpy(slot,h,sizeof(h));
+    const uint32_t bytes=record_stride(slot->size);
+    uint32_t *to=(uint32_t *)(void *)slot->bytes;
+    for(uint32_t n=((uint32_t)slot->size+3u)/4u,i=0;i<n;++i)to[i]=from[4u+i];
+    at+=bytes;w->words_read_at=at==ring?0:at;w->copy_of=read;w->copy_valid=true;
+    /* The record itself is free as soon as it is copied. */
+    atomic_store_explicit(&w->words_read,atomic_load_explicit(&w->words_read,memory_order_relaxed)+skip+bytes,memory_order_release);
+    return slot;
+}
 /* Consumer only, after acquiring a nonempty logical queue or while holding its
  * current decoder borrow. One record can cross at most one sealed page tail. */
 static media_t *read_slot(dbt_codec_worker_t *w,uint32_t read){
+    if(w->words)return words_get(w,read);
     if(!w->packed_media)return (media_t *)(w->packet_storage+(read&(w->depth-1u))*w->stride);
     uint32_t page=atomic_load_explicit(&w->media_page_read,memory_order_relaxed);
     media_t *slot=(media_t *)(w->packet_storage+(page&(w->depth-1u))*w->stride+w->media_read_offset);
@@ -260,11 +301,26 @@ static media_t *write_slot(dbt_codec_worker_t *w,uint32_t written,uint16_t size)
     media_t *slot=(media_t *)(w->packet_storage+((page-1u)&(w->depth-1u))*w->stride+offset);
     w->media_write_offset=(uint16_t)(offset+bytes);return slot;
 }
+void dbt_codec_worker_want_room(dbt_codec_worker_t *w){if(w)atomic_store_explicit(&w->room_wanted,true,memory_order_release);}
+uint16_t dbt_codec_worker_free_packets(const dbt_codec_worker_t *w,uint32_t record){
+    if(!w || !record)return 0;
+    const uint32_t layout=atomic_load_explicit(&w->queue_layout,memory_order_acquire);
+    if(!w->words || !(layout&DBT_CODEC_QUEUE_DEPTH_MASK))return dbt_codec_worker_free_slots(w);
+    /* less the end of the ring that a full-size record may skip */
+    const uint32_t stride=layout>>16,ring=w->words_bytes,
+        used=atomic_load_explicit(&w->words_written,memory_order_acquire)-atomic_load_explicit(&w->words_read,memory_order_acquire)+stride;
+    return used<ring?(uint16_t)((ring-used)/record):0;
+}
 uint16_t dbt_codec_worker_free_slots(const dbt_codec_worker_t *w){
     if(!w)return 0;
     uint32_t layout=atomic_load_explicit(&w->queue_layout,memory_order_acquire);
     uint32_t depth=layout&DBT_CODEC_QUEUE_DEPTH_MASK;
     if(!depth || depth>16u)return 0;
+    if(w->words){ /* full-size packets that fit for certain, wherever the ring wraps */
+        const uint32_t stride=layout>>16,used=atomic_load_explicit(&w->words_written,memory_order_acquire)-atomic_load_explicit(&w->words_read,memory_order_acquire);
+        const uint32_t fits=used<w->words_bytes?(w->words_bytes-used)/stride:0;
+        return fits?(uint16_t)(fits-1u):0;
+    }
     uint32_t read=atomic_load_explicit((layout&DBT_CODEC_QUEUE_PACKED)?&w->media_page_read:&w->media_read,memory_order_acquire);
     uint32_t written=atomic_load_explicit((layout&DBT_CODEC_QUEUE_PACKED)?&w->media_page_written:&w->media_written,memory_order_acquire);
     uint32_t used=written-read;
@@ -304,15 +360,13 @@ dbt_result_t dbt_codec_worker_media(void *context,const dbt_avdtp_media_t *packe
     w->input_epoch=epoch;w->input_sequence=packet->sequence;w->input_ssrc=packet->ssrc;
     uint32_t written=atomic_load_explicit(&w->media_written,memory_order_relaxed);
     uint32_t queued=written-atomic_load_explicit(&w->media_read,memory_order_acquire);
-    media_t *slot=write_slot(w,written,packet->size);
-    if(!slot){
+    media_t *slot=w->words?NULL:write_slot(w,written,packet->size);
+    if(w->words?!words_put(w,&input,packet->payload):!slot){
         atomic_fetch_add(&w->queue_full_drops,1);atomic_fetch_add(&w->media_drops,1);
         trace(w,DBT_CODEC_QUEUE_FULL,&input,packet->sequence,packet->ssrc,DBT_NO_SPACE);return DBT_NO_SPACE;
     }
     if(queued+1u>atomic_load(&w->queue_high_water))atomic_store(&w->queue_high_water,queued+1u);
-    slot->timestamp=packet->timestamp;slot->ssrc=packet->ssrc;slot->sequence=packet->sequence;slot->size=packet->size;
-    slot->payload_type=packet->payload_type;slot->marker=packet->marker;
-    slot->prefix[0]=input.prefix[0];slot->prefix[1]=input.prefix[1];memcpy(slot->bytes,packet->payload,packet->size);
+    if(slot){copy(slot,&input,offsetof(media_t,bytes));memcpy(slot->bytes,packet->payload,packet->size);}
     if(atomic_load_explicit(&w->duration_epoch,memory_order_acquire)==epoch){
         uint32_t frames=w->media_frames(&w->decoder.config,packet);
         if(!frames || frames>=0x80000000u)atomic_store_explicit(&w->duration_epoch,0,memory_order_release);
@@ -329,7 +383,9 @@ dbt_result_t dbt_codec_worker_receipt(dbt_codec_worker_t *w,dbt_codec_receipt_t 
 static void clear(dbt_codec_worker_t *w){
     atomic_store_explicit(&w->started_epoch,0,memory_order_release);
     pending_clear(w);w->media_active=false;
-    if(w->packet_storage)dbt_codec_release(&w->decoder,w->packet_storage);
+    if(w->words){w->hooks.release_words(w->hooks.decoder.context,w->packet_storage);dbt_codec_release(&w->decoder,w->packet_copy);}
+    else if(w->packet_storage)dbt_codec_release(&w->decoder,w->packet_storage);
+    w->words=w->copy_valid=false;w->packet_copy=0;
     w->packet_storage=0;dbt_codec_close(&w->decoder);w->configured=w->streaming=w->sequence_valid=false;
     atomic_store_explicit(&w->queue_layout,0,memory_order_release);
     atomic_store(&w->resident_bytes,w->decoder.allocated_bytes);
@@ -343,7 +399,17 @@ static dbt_result_t construct(dbt_codec_worker_t *w,const dbt_codec_config_t *co
        !queue.low_water || queue.low_water>depth || (packed && depth<2u))return DBT_INVALID;
     w->depth=depth;w->low_water=queue.low_water;w->packed_media=packed;
     dbt_result_t result=dbt_codec_open(&w->decoder,config);if(result!=DBT_OK)return result;
-    w->packet_storage=dbt_codec_allocate(&w->decoder,w->stride*w->depth);
+    if(w->hooks.allocate_words && w->hooks.release_words && !packed){
+        const uint32_t least=(uint32_t)w->stride*w->depth;
+        w->words_bytes=least;
+        w->packet_storage=w->hooks.allocate_words(w->hooks.decoder.context,&w->words_bytes);
+        if(w->packet_storage && (w->words_bytes<least || w->words_bytes&7u))w->words_bytes=least;
+        w->packet_copy=w->packet_storage?dbt_codec_allocate(&w->decoder,w->stride):0;
+        if(w->packet_storage && !w->packet_copy){w->hooks.release_words(w->hooks.decoder.context,w->packet_storage);w->packet_storage=0;}
+        w->words=w->packet_storage!=0;w->copy_valid=false;w->words_write_at=w->words_read_at=0;
+        atomic_store(&w->words_written,0);atomic_store(&w->words_read,0);
+    }
+    if(!w->words)w->packet_storage=dbt_codec_allocate(&w->decoder,w->stride*w->depth);
     if(!w->packet_storage){dbt_codec_close(&w->decoder);return DBT_NO_SPACE;}
     w->configured=true;w->sequence_valid=false;atomic_store(&w->media_written,0);atomic_store(&w->media_read,0);
     atomic_store(&w->media_page_written,0);atomic_store(&w->media_page_read,0);
@@ -387,6 +453,7 @@ static dbt_sink_work_result_t control(dbt_codec_worker_t *w,const dbt_codec_job_
         pending_clear(w);w->media_active=false;
         w->sequence_valid=false;atomic_store(&w->media_read,atomic_load(&w->media_written));
         atomic_store(&w->media_page_written,0);atomic_store(&w->media_page_read,0);
+        w->copy_valid=false;w->words_write_at=w->words_read_at=0;atomic_store(&w->words_written,0);atomic_store(&w->words_read,0);
         w->media_write_offset=w->media_read_offset=0;
         if(w->decoder.config.ops->reset(&w->decoder)!=DBT_OK){fault(w);return DBT_SINK_WORK_FATAL;}
         if(start){
@@ -456,7 +523,7 @@ static void retire_slot(dbt_codec_worker_t *w,uint32_t read){
     /* A partial receive-credit grant can become possible before the low-water
      * crossing. Signal each reclaimed slot in this pressure region; the host
      * may coalesce notifications. Below it all controller permits already fit. */
-    if(w->packed_media || queued>=w->low_water)wake_owner(w);
+    if(w->packed_media || (w->words?atomic_exchange_explicit(&w->room_wanted,false,memory_order_acq_rel):queued>=w->low_water))wake_owner(w);
 }
 static void retire_media(dbt_codec_worker_t *w,uint32_t read,dbt_result_t result){
     if(result!=DBT_OK){
@@ -479,7 +546,7 @@ static void fail_media(dbt_codec_worker_t *w,uint32_t read){
 static bool pcm_retire(dbt_codec_worker_t *w,uint32_t now,bool cancel){
     if(!w->pcm_ticket)return true;
     w->output_blocked=true;w->control_blocked=true;
-    if(!w->pcm_timedout && now-w->last_progress>=DBT_CODEC_PCM_STALL_MS){
+    if(!w->pcm_timedout && now-w->last_progress>=pcm_stall_ms(w)){
         w->pcm_timedout=true;atomic_fetch_add(&w->pcm_timeouts,1);
         uint32_t read=atomic_load_explicit(&w->media_read,memory_order_relaxed);
         const media_t *slot=read_slot(w,read);
@@ -549,7 +616,7 @@ static uint16_t deferred_step(dbt_codec_worker_t *w,uint32_t now,uint16_t budget
                     trace(w,DBT_CODEC_PCM_BUSY,slot,slot->sequence,slot->ssrc,result);
                 }
                 w->output_blocked=true;atomic_fetch_add(&w->pcm_backpressure,1);
-                if(now-w->last_progress>=DBT_CODEC_PCM_STALL_MS){
+                if(now-w->last_progress>=pcm_stall_ms(w)){
                     const media_t *slot=read_slot(w,read);
                     trace(w,DBT_CODEC_PCM_TIMEOUT,slot,slot->sequence,slot->ssrc,DBT_BUSY);
                     atomic_fetch_add(&w->pcm_timeouts,1);fail_media(w,read);
@@ -604,10 +671,10 @@ bool dbt_codec_worker_deadline(const dbt_codec_worker_t *w,uint32_t *when){
     if(!w || !when)return false;
     if(w->pcm_ticket){
         if(w->pcm_timedout || w->pcm_fault_latched || w->pcm_cancel_requested)return false;
-        *when=w->last_progress+DBT_CODEC_PCM_STALL_MS;return true;
+        *when=w->last_progress+pcm_stall_ms(w);return true;
     }
     if(w->control_phase){if(w->control_timedout)return false;*when=w->control_since+1500u;return true;}
-    if(enabled(w) && w->pending_pcm && w->output_blocked){*when=w->last_progress+DBT_CODEC_PCM_STALL_MS;return true;}
+    if(enabled(w) && w->pending_pcm && w->output_blocked){*when=w->last_progress+pcm_stall_ms(w);return true;}
     if(w->configured && !w->media_active && !w->pending_pcm && w->decoder.config.ops->deadline)
         return w->decoder.config.ops->deadline(&w->decoder,when);
     return false;
