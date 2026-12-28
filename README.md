@@ -24,13 +24,33 @@ Bluetooth host stack and decoders for LDAC, LHDC V5 (up to 192 kHz / 24-bit / 10
 | | |
 |---|---|
 | **Every popular hi-res codec** | LDAC, LHDC V5, aptX, aptX HD, AAC, SBC, Opus and Samsung SSC on one ESP32 |
-| **192 kHz / 24-bit** | LHDC V5 at 1000 kbps takes 27 % of one core, and 58 KB of heap stay free |
+| **192 kHz / 24-bit** | LHDC V5 at 1000 kbps takes 28 % of one core, and 140 KB of heap stay free while it streams |
 | **Fast decoders** | Own decoder kernels for every codec, scheduled for the ESP32's pipeline, bit-identical to the original libraries |
 | **Original ESP32, no PSRAM** | 4 MB flash, 520 KB SRAM; a codec's memory is allocated only while it plays |
-| **Pure playback** | A2DP sink + AVRCP only: no BLE, no DSP, no sound effects; the decoder owns a whole core |
+| **Pure playback** | A2DP sink + AVRCP: at full volume every bit of the decoder reaches the DAC, no DSP and no effects ([versions with bass and loudness](#four-versions) exist) |
+| **One core is enough** | Bluetooth, decoder and output also fit on a single core, and half of it stays free at 192 kHz / 1000 kbps |
 | **Own Bluetooth host stack** | Talks to Espressif's controller over HCI; no Bluedroid or NimBLE |
-| **Glitch-free buffering** | 150 ms jitter buffer kept mostly compressed, clock-drift correction without a resampler |
+| **Glitch-free buffering** | 180 ms jitter buffer kept compressed; the audio clock follows the phone, so no sample is ever dropped or repeated |
 | **Builds from this repo** | ESP-IDF 6.1 and all decoder libraries are bundled |
+
+## Four versions
+
+The same firmware in four branches. All of them play every codec.
+
+| Branch | Cores | Sound | CPU left at LHDC V5 192 kHz / 1000 kbps | Free heap |
+|---|---|---|---|---|
+| [`main`](https://github.com/WillyBilly06/esp32-hifi-a2dp-sink) | 2 | bit-exact | 74 % of core 0, 86 % of core 1 | 140 KB |
+| [`one-core`](https://github.com/WillyBilly06/esp32-hifi-a2dp-sink/tree/one-core) | 1 | bit-exact | 53 % of the only core | 156 KB |
+| [`dsp`](https://github.com/WillyBilly06/esp32-hifi-a2dp-sink/tree/dsp) | 2 | deep bass + loudness | 68 % of core 0, 86 % of core 1 | 139 KB |
+| [`dsp-one-core`](https://github.com/WillyBilly06/esp32-hifi-a2dp-sink/tree/dsp-one-core) | 1 | deep bass + loudness | 46 % of the only core | 155 KB |
+
+Measured over Bluetooth with a phone that streams noise, which is as much work for the codec as music.
+
+* **Bit-exact:** at full volume the DAC gets exactly the samples of the decoder; below that, one multiply sets the volume.
+* **Deep bass + loudness:** +6 dB below about 100 Hz and up to +6 dB of volume, as far as the loudest peak of the song leaves
+  room. Nothing clips, and the level does not pump. Set the values in `native_bt/pure_sink/main/sound.h` of these branches.
+* **One core:** the second core is off (`CONFIG_FREERTOS_UNICORE`), and the 32 KB of its flash cache join the packet queue.
+  To keep the second core for your own code instead, use `main`: core 1 only runs Bluetooth there.
 
 ## Codecs
 
@@ -87,32 +107,39 @@ Load of the decoder core (core 0, one of the two 240 MHz cores) in the complete 
 
 | Stream | First version | Now | Free heap |
 |---|---|---|---|
-| LHDC V5 192 kHz / 24-bit / 1000 kbps | 69 % | **27 %** | 40 → 58 KB |
-| LHDC V5 192 kHz / 24-bit / 500 kbps | 52 % | **21 %** | 40 → 58 KB |
-| LHDC V5 96 kHz / 24-bit / 1000 kbps | 38 % | **16 %** | 58 → 71 KB |
-| LHDC V5 48 kHz / 24-bit / 1000 kbps | 22 % | **11 %** | 65 → 78 KB |
-| LDAC 96 kHz / 990 kbps | 26 % | **8 %** | 71 → 78 KB |
-| LDAC 96 kHz / 330 kbps | 22 % | **6 %** | 71 → 78 KB |
-| SSC UHQ 96 kHz / 24-bit / 584 kbps | 40 % | **27 %** | 62 → 52 KB |
-| SSC 48 kHz / 24-bit / 192 kbps | 19 % | **14 %** | 62 → 52 KB |
-| aptX HD 48 kHz | 60 % | **32 %** | 94 → 96 KB |
-| aptX 48 kHz | 59 % | **32 %** | 94 → 96 KB |
-| AAC 48 kHz / 320 kbps | 19 % | **14 %** | 58 → 58 KB |
-| AAC 44.1 kHz / 256 kbps | 17 % | **12 %** | 58 → 58 KB |
-| SBC 48 kHz / 328 kbps | 11 % | **6 %** | 97 → 97 KB |
-| Opus 256 kbps, 10 ms frames | 43 % | **21 %** | 49 → 65 KB |
-| Opus 128 kbps, 20 ms frames | 25 % | **12 %** | 47 → 62 KB |
+| LHDC V5 192 kHz / 24-bit / 1000 kbps | 69 % | **28 %** | 39 → 148 KB |
+| LHDC V5 192 kHz / 24-bit / 500 kbps | 52 % | **22 %** | 39 → 148 KB |
+| LHDC V5 96 kHz / 24-bit / 1000 kbps | 38 % | **17 %** | 57 → 160 KB |
+| LHDC V5 48 kHz / 24-bit / 1000 kbps | 22 % | **11 %** | 63 → 167 KB |
+| LDAC 96 kHz / 990 kbps | 26 % | **10 %** | 70 → 167 KB |
+| LDAC 96 kHz / 330 kbps | 22 % | **8 %** | 70 → 167 KB |
+| SSC UHQ 96 kHz / 24-bit / 584 kbps | 40 % | **25 %** | 61 → 142 KB |
+| SSC 48 kHz / 24-bit / 192 kbps | 19 % | **12 %** | 61 → 142 KB |
+| aptX HD 48 kHz | 60 % | **32 %** | 92 → 170 KB |
+| aptX 48 kHz | 59 % | **32 %** | 92 → 170 KB |
+| AAC 48 kHz / 320 kbps | 19 % | **11 %** | 57 → 148 KB |
+| AAC 44.1 kHz / 256 kbps | 17 % | **9 %** | 57 → 148 KB |
+| SBC 48 kHz / 328 kbps | 11 % | **7 %** | 94 → 172 KB |
+| Opus 256 kbps, 10 ms frames | 43 % | **17 %** | 47 → 141 KB |
+| Opus 128 kbps, 20 ms frames | 25 % | **10 %** | 46 → 138 KB |
 
 Measured with recorded streams that a test build of this firmware plays from flash in real time, with the Bluetooth
-stack, packet queue, PCM ring and I2S output running, but without radio traffic. All streams ran without underruns. The
-load moves by about 1 - 3 points with the place the linker gives code and tables, because everything runs from flash.
+stack, packet queue and I2S output running, but without a phone; a connected phone takes about 7 KB more heap. All streams ran
+without underruns, on two cores and on one. The load moves by about 1 - 3 points with the place the linker gives code and
+tables, because everything runs from flash. 1 KB is 1024 bytes.
 
-**Same sound:** the PCM of every decoder is bit-identical to the first version, which used the bundled libraries. This
+**Same sound:** the PCM of every decoder is bit-identical to the first version, which used the bundled libraries, with
+one deliberate exception: LHDC V5 now uses the exact window of the encoder, which removes 16 - 38 dB of distortion
+([details](docs/lhdc-v5.md#the-synthesis-window)). This
 was compared on the ESP32 with all sample rates, bit depths and bitrates, music, sweeps, tones and noise, and on a PC
 with damaged packets. No codec code is in IRAM, and a codec's memory is returned when its stream closes.
 
-**Memory:** SSC is the only codec that needs more RAM than before (11 KB). Two tables that it reads all the time are
-copied to RAM while it plays; with one of them in flash, the 96 kHz load reached 47 %.
+**Memory:** the packet queue and the receive queue lie in instruction RAM that nothing else can use (it takes whole 32-bit
+words only), the decoder writes straight into the DMA buffers of the I2S, and there is no PCM ring and no output task.
+
+**Flash:** the firmware reads the flash with four data lines (QIO). Everything runs from there, so every cache miss gets
+shorter. The boot loader stays with two lines if a chip refuses; for a module that has not all four lines wired set
+`CONFIG_ESPTOOLPY_FLASHMODE_DIO=y`.
 
 How the LHDC V5 decoder works: [docs/lhdc-v5.md](docs/lhdc-v5.md).
 
@@ -130,20 +157,19 @@ flowchart LR
     phone["Phone / PC"] -- "Bluetooth A2DP + AVRCP" --> ctrl
     subgraph esp["ESP32"]
         ctrl["BT controller<br/>(core 1)"] -- HCI --> host["native_bt host stack<br/>L2CAP · AVDTP · AVRCP<br/>(core 1)"]
-        host -- "encoded packets<br/>(jitter queue)" --> dec["Codec worker<br/>LDAC · LHDC · SSC · aptX · AAC · SBC · Opus<br/>(core 0)"]
-        dec -- PCM --> ring["PCM ring 64 KB"] --> i2s["I2S writer<br/>volume · drift<br/>(core 1)"]
+        host -- "encoded packets<br/>(jitter queue)" --> dec["Codec worker<br/>LDAC · LHDC · SSC · aptX · AAC · SBC · Opus<br/>volume (core 0)"]
+        dec -- "32-bit PCM" --> i2s["I2S DMA buffers<br/>clock follows the phone"]
     end
     i2s --> dac["PCM5102A"] --> spk(("Speaker"))
 ```
 
-* **Jitter buffer:** about 150 ms in total, most of it still compressed in the packet queue (encoded audio is 5–10×
+* **Jitter buffer:** about 180 ms in total, most of it still compressed in the packet queue (encoded audio is 5–10×
   smaller than PCM). Playback starts once the buffer is full and restarts the same way after an underrun.
-* **Clock drift:** no resampler. The writer averages the buffered audio over ~2.5 s and drops or repeats a single
-  sample when it drifts more than 20 ms from its set-point, which is capped at what the buffer can hold (at
-  192 kHz the PCM ring holds 56 ms).
+* **Clock drift:** the output averages the buffered audio over ~2.5 s and tunes the audio clock (APLL) by a few
+  millionths to keep it constant. Every decoded sample reaches the DAC exactly once, without a resampler.
 * **Volume:** AVRCP absolute volume, one multiply per sample.
 * **Logs:** codec configuration and memory on every stream start, every AVDTP signal in hex, link events with their
-  HCI reason, and a status line every 10 s (heap, buffer level, underruns, drift slips, decoder load).
+  HCI reason, and a status line every 10 s (heap, buffer level, underruns, clock tuning, lost packets, decoder load).
 
 The firmware design is described in [native_bt/pure_sink/README.md](native_bt/pure_sink/README.md).
 
@@ -184,8 +210,8 @@ iPhones send SBC or AAC only. AAC at 44.1 kHz is the best an iPhone can do over 
 <details>
 <summary><b>Can the decoders run on both cores?</b></summary>
 
-They do not need to. One core does all the decoding and stays more than 60 % free with every codec; the other one
-runs Bluetooth and I2S.
+They do not need to: with every codec one core does all the decoding and has more than 60 % left. Even Bluetooth, decoder and
+output together fit on one core, see [Four versions](#four-versions).
 </details>
 
 <details>

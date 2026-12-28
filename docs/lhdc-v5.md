@@ -16,8 +16,8 @@ Original ESP32 at 240 MHz, one core, music-like signal, 5 ms frames, decoder alo
 | 96 kHz / 24-bit / 1000 kbps | 35 % | 14 % | 27.1 → 14.3 KB |
 | 48 kHz / 24-bit / 1000 kbps | 21 % | 9.5 % | 20.2 → 7.8 KB |
 
-In the complete firmware, with the packet queue, the copy to the PCM ring and the I2S output, 192 kHz / 1000 kbps
-takes 27 % of the decoder core.
+In the complete firmware, with the packet queue, the volume and the I2S output, 192 kHz / 1000 kbps takes 28 % of the decoder
+core.
 
 ## How it works
 

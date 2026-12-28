@@ -68,12 +68,14 @@ and adds short silences during that time.
 Watch the speaker's status line (every 10 s):
 
 ```
-pure_sink: heap free 68012 ... | codec LDAC 42724 B | ring 113/113 ms (target 140) playing | vol 127 |
-underruns 0, slips -1174/+1203 | encoded 10 ms | media dropped 0, rejected 0 | decoder busy 26%
+pure_sink: heap free 146612 min 145924 ... | codec LDAC 9304 B | output 30/30 ms (target 180) playing | vol 127 |
+underruns 0, clock +42 ppm, slips -0/+0 | encoded 150 ms | media lost 0, skipped 0 ms, dropped 0, rejected 0 | decoder busy 7%
 ```
 
 * `underruns` counts how often the buffer ran dry. Rising counts usually come from a busy radio (Wi-Fi on 2.4 GHz,
   distance); lower the LDAC quality or the SBC bitpool in the driver's app.
+* `clock` is how far the audio clock is tuned to follow the PC. `slips` stay 0 while that works.
+* `media lost` counts packets the PC never sent (gaps in its numbering), a sign of a weak or busy radio link.
 * `media dropped` counts packets that did not fit in the queue, and `rejected` counts packets the decoder could not
   read.
-* `decoder busy` is the decoder core's load. 96 kHz LDAC and SSC UHQ are the heaviest, at about 25–50 %.
+* `decoder busy` is the share of time the decoder works. aptX and LHDC V5 at 192 kHz are the heaviest, at about 25–30 %.
