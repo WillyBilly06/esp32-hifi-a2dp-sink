@@ -82,6 +82,9 @@ dbt_result_t dbt_runtime_enable_rx_flow(dbt_runtime_t *runtime, uint16_t packet_
                                        uint16_t packet_count);
 dbt_result_t dbt_runtime_receive(dbt_runtime_t *runtime, const uint8_t *data, uint16_t size);
 void dbt_runtime_poll(dbt_runtime_t *runtime, uint32_t now_ms, uint16_t rx_budget, uint16_t tx_budget);
+/* The part of dbt_runtime_poll that brings in packets and returns receive credits. For an owner that has seen dbt_runtime_wait_ms() > 0
+ * and was only woken by audio since: timeouts, channels and transmissions wait for the next complete poll. */
+void dbt_runtime_poll_receive(dbt_runtime_t *runtime, uint32_t now_ms, uint16_t rx_budget);
 /* As poll, with a scheduling point after each fully retired healthy HCI packet.
  * Consumed RX credits get one nonblocking poll before the scheduling point.
  * This precedes ordinary command pumping; the legacy post-batch hook is intact.

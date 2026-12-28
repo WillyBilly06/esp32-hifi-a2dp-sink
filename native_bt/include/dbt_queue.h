@@ -8,7 +8,14 @@
 /* One controller-task producer, one host-task consumer. No borrowed RX data.
  * Caller input/output buffers must be disjoint from queue storage. */
 #ifdef DBT_QUEUE_WORDS
-#define DBT_QUEUE_BYTES 8192u /* five full-size packets: see dbt_queue_use_words */
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+#ifdef CONFIG_FREERTOS_UNICORE
+#define DBT_QUEUE_BYTES 16384u /* one core leaves 32 KB more of that memory: twice the queue, so the host wakes up half as often */
+#else
+#define DBT_QUEUE_BYTES 8192u /* seven full-size packets: see dbt_queue_use_words */
+#endif
 #else
 #define DBT_QUEUE_BYTES 4096u
 #endif
