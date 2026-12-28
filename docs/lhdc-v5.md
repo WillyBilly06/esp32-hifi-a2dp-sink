@@ -11,10 +11,10 @@ Original ESP32 at 240 MHz, one core, music-like signal, 5 ms frames, decoder alo
 
 | Stream | First version | Now | Decoder RAM |
 |---|---|---|---|
-| 192 kHz / 24-bit / 1000 kbps | 64 % of a core | **24.5 %** | 50.6 → 27.3 KB |
-| 192 kHz / 24-bit / 500 kbps | 47 % | 18 % | 50.6 → 27.3 KB |
-| 96 kHz / 24-bit / 1000 kbps | 35 % | 14 % | 27.1 → 14.3 KB |
-| 48 kHz / 24-bit / 1000 kbps | 21 % | 9.5 % | 20.2 → 7.8 KB |
+| 192 kHz / 24-bit / 1000 kbps | 64 % of a core | **24.5 %** | 49.4 → 26.7 KB |
+| 192 kHz / 24-bit / 500 kbps | 47 % | 18 % | 49.4 → 26.7 KB |
+| 96 kHz / 24-bit / 1000 kbps | 35 % | 14 % | 26.5 → 13.9 KB |
+| 48 kHz / 24-bit / 1000 kbps | 21 % | 9.5 % | 19.7 → 7.5 KB |
 
 In the complete firmware, with the packet queue, the volume and the I2S output, 192 kHz / 1000 kbps takes 28 % of the decoder
 core.
@@ -51,6 +51,6 @@ the quantization of the encoder is left. Tones at -3 dBFS, streamed over Bluetoo
 
 Nothing is allocated until an LHDC stream opens, and everything is freed when it closes; the heap is the same after any
 number of open/close cycles. Each stage reads one work area and writes another one, so symbols, spectrum, FFT, time
-signals and PCM share three areas. The largest block has 7.7 KB, so it fits a fragmented heap.
+signals and PCM share three areas. The largest block has 7.5 KB, so it fits a fragmented heap.
 
 One core is enough: the option to decode the two channels on both cores is gone.
