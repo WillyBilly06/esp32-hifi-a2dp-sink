@@ -45,7 +45,7 @@ dbt_result_t dbt_sbc_decoder_open(dbt_sbc_decoder_t *d,dbt_sbc_config_t config){
      * unconditionally). Immutable synthesis tables remain in codec .rodata. */
     uint16_t data=(uint16_t)(4u*16u*config.channels*8u+2u*config.channels*8u*27u);
     uint16_t pcm=(uint16_t)(2u*config.channels*config.samples);
-    uint16_t bytes=(uint16_t)(sizeof(decoder_state_t)+data+pcm+maximum+4u);
+    uint16_t bytes=(uint16_t)(sizeof(decoder_state_t)+data+pcm+maximum+12u);
     decoder_state_t *s=(decoder_state_t *)d->hooks.allocate(d->hooks.context,bytes);
     if(!s)return DBT_NO_SPACE;
     if((uintptr_t)s%4u){d->hooks.release(d->hooks.context,(uint8_t *)s);return DBT_INVALID;}
@@ -63,7 +63,7 @@ dbt_result_t dbt_sbc_decoder_frame(void *context,const dbt_sbc_frame_t *frame,ui
     int16_t *pcm=(int16_t *)((uint8_t *)s->data+s->data_bytes);
     uint8_t *input=(uint8_t *)pcm+s->pcm_bytes;
     for(unsigned i=0;i<frame->size;++i)input[i]=frame->data[i];
-    for(unsigned i=0;i<4;++i)input[frame->size+i]=0;
+    for(unsigned i=0;i<12;++i)input[frame->size+i]=0; /* the sample reader is up to two words ahead */
     const OI_BYTE *cursor=input;OI_UINT32 left=frame->size,written=s->pcm_bytes;
     OI_STATUS status=OI_CODEC_SBC_DecodeFrame(&s->codec,&cursor,&left,pcm,&written);
     if(status!=OI_OK || left || cursor!=input+frame->size || written!=s->pcm_bytes){++d->failures;return DBT_INVALID;}
