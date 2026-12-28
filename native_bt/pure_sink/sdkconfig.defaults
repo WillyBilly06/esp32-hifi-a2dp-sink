@@ -17,12 +17,10 @@ CONFIG_BTDM_CTRL_BR_EDR_MAX_SYNC_CONN=0
 # No Wi-Fi here: nothing to share the radio with.
 # CONFIG_ESP_COEX_SW_COEXIST_ENABLE is not set
 
-# Core 1: controller + host owner. Core 0: the decoder, which also writes the output.
-CONFIG_BTDM_CTRL_PINNED_TO_CORE_1=y
-CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
+# Everything on core 0, by priority: controller, host owner, decoder (which also writes the output). The second core stays off, and
+# its flash cache becomes 32 KB of instruction RAM for the packet queue.
+CONFIG_FREERTOS_UNICORE=y
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=4608
-CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y
-CONFIG_FREERTOS_TIMER_TASK_AFFINITY_CPU1=y
 CONFIG_FREERTOS_HZ=1000
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 

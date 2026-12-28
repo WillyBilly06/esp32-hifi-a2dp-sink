@@ -19,6 +19,8 @@ Bluetooth host stack and decoders for LDAC, LHDC V5 (up to 192 kHz / 24-bit / 10
 
 ---
 
+> **Branch `one-core`:** everything runs on core 0, the second core is off. The [other versions](#four-versions) are in their own branches.
+
 ## Highlights
 
 | | |

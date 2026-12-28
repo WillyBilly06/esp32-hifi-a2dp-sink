@@ -7,6 +7,8 @@ hold the other three versions (see the main README).
 
 ## Architecture
 
+In this branch everything runs on core 0; read core 1 as core 0 in the picture.
+
 ```
 phone ──BR/EDR──> ESP32 controller (VHCI, core 1)
                      │ HCI
