@@ -14,6 +14,9 @@ CONFIG_BTDM_CTRL_BLE_MAX_CONN=1
 CONFIG_BTDM_CTRL_BR_EDR_MAX_ACL_CONN=1
 CONFIG_BTDM_CTRL_BR_EDR_MAX_SYNC_CONN=0
 # CONFIG_BTDM_CTRL_MODEM_SLEEP is not set
+# Ordinary interrupts for the radio. The level-4 ones go through a queue of their own, which only pays off next to Wi-Fi and costs 2 % of
+# a core.
+# CONFIG_BTDM_CTRL_HLI is not set
 # No Wi-Fi here: nothing to share the radio with.
 # CONFIG_ESP_COEX_SW_COEXIST_ENABLE is not set
 
