@@ -3,7 +3,8 @@
  * Bluetooth Classic only (the ESP32 controller runs in dual mode because the
  * host's controller bring-up requires it, but nothing LE is enabled: no
  * advertising, GATT or LE SMP). Services: SDP, A2DP sink (all codecs incl.
- * SSC), AVRCP controller/target. Output: I2S to a PCM5102A.
+ * SSC), AVRCP controller/target. Output: deep bass and loudness (sound.c),
+ * I2S to a PCM5102A.
  *
  * Task layout
  *   core 1: BT controller (prio 23), this host owner (20), bond-store NVS
@@ -36,6 +37,7 @@
 #include "pure_sink.h"
 #include "sdkconfig.h"
 #include "sink_avrcp.h"
+#include "sound.h"
 
 #if !CONFIG_IDF_TARGET_ESP32 || !CONFIG_BT_CONTROLLER_ONLY || !CONFIG_BTDM_CTRL_MODE_BTDM
 #error "pure_sink requires the original ESP32, controller-only Bluetooth and dual-mode controller"
@@ -352,6 +354,8 @@ void app_main(void) {
     /* The I2S channel comes first: its DMA buffers stay below everything a stream allocates. */
     if (audio_out_init() != ESP_OK) park("audio output");
     audio_out_set_volume(INITIAL_VOLUME);
+    audio_out_set_stage(&sound_stage);
+    ESP_LOGI(TAG, "sound: %s", audio_out_stage_name());
 
     dbt_transport_t transport = {0, transport_ready, transport_send};
     dbt_runtime_hooks_t hooks = {0};

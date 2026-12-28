@@ -90,6 +90,27 @@ void audio_out_set_volume(uint8_t volume) {
     atomic_store_explicit(&volume_now, volume, memory_order_relaxed);
 }
 
+/* -------------------------------------------------------------- sound stage */
+static const audio_out_stage_t *_Atomic stage_wanted;
+static const audio_out_stage_t *stage_now; /* NULL: the volume has been applied by convert() */
+static uint32_t staged;                    /* frames of the buffer being written that the stage has done */
+void audio_out_set_stage(const audio_out_stage_t *stage) { atomic_store_explicit(&stage_wanted, stage, memory_order_release); }
+const char *audio_out_stage_name(void) {
+    const audio_out_stage_t *const stage = atomic_load_explicit(&stage_wanted, memory_order_acquire);
+    return stage ? stage->name : "plain";
+}
+static float stage_volume(void) { return (float)atomic_load_explicit(&gain_q16, memory_order_relaxed) * 0x1p-16f; }
+static void stage_choose(void) {
+    const audio_out_stage_t *const stage = atomic_load_explicit(&stage_wanted, memory_order_acquire);
+    stage_now = stage && stage->prepare(rate_now) ? stage : NULL;
+}
+/* Everything up to frame `end` of a buffer, in multiples of 8; the few frames left over wait for the next piece. */
+static void stage_run(int32_t *frames, uint32_t end) {
+    const uint32_t n = (end - staged) & ~7u;
+    if (stage_now && n) stage_now->run(frames + 2u * staged, (int)n, stage_volume());
+    staged += n;
+}
+
 /* ------------------------------------------------------------- APLL tuning */
 /* f = crystal * (4 + sdm2 + sdm1/256 + sdm0/65536) / (2 * (o_div + 2)). Only the multiplier is written: no recalibration, no gap. */
 static void trim_begin(bool apll) {
@@ -238,6 +259,7 @@ static void prefill(void) {
     channel_stop();
     atomic_store_explicit(&played, 0, memory_order_relaxed);
     filled = fill_at = 0;
+    staged = 0;
     state = OUT_PREFILL;
     prefill_began_us = esp_timer_get_time();
     atomic_store_explicit(&stat_playing, false, memory_order_relaxed);
@@ -346,7 +368,8 @@ dbt_result_t audio_out_pcm(const void *samples, uint16_t frames, uint32_t rate, 
     }
     const uint8_t *in = samples;
     const uint32_t in_bytes = (uint32_t)channels * sample_bytes;
-    const int32_t gain = atomic_load_explicit(&gain_q16, memory_order_relaxed);
+    if (staged >= fill_at) stage_choose(); /* no change while frames wait for the stage */
+    const int32_t gain = stage_now ? 65536 : atomic_load_explicit(&gain_q16, memory_order_relaxed);
     for (uint32_t left = frames; left;) {
         uint32_t n = FRAMES - fill_at;
         if (n > left) n = left;
@@ -355,17 +378,18 @@ dbt_result_t audio_out_pcm(const void *samples, uint16_t frames, uint32_t rate, 
         in += n * in_bytes;
         left -= n;
         fill_at += n;
+        stage_run(out, fill_at);
         if (fill_at < FRAMES) break;
-        fill_at = 0;
+        fill_at = staged = 0;
         ++filled;
         const int slip = state == OUT_PLAY ? follow_clock() : 0;
         if (slip < 0) { /* leave out the last frame */
             --filled;
-            fill_at = FRAMES - 1u;
+            fill_at = staged = FRAMES - 1u;
             atomic_fetch_add_explicit(&stat_dropped, 1, memory_order_relaxed);
         } else if (slip > 0 && (int32_t)(filled - atomic_load(&played)) < (int32_t)BUFFERS && left < FRAMES) {
             memcpy(buffer[filled % BUFFERS], out + 2u * (FRAMES - 1u), 8u); /* play the last frame twice */
-            fill_at = 1;
+            fill_at = staged = 1;
             atomic_fetch_add_explicit(&stat_repeated, 1, memory_order_relaxed);
         }
     }
@@ -377,7 +401,8 @@ dbt_result_t audio_out_stream(bool start, uint32_t rate, uint8_t channels, uint8
         if (state == OUT_PLAY) { /* play out what is buffered, then stop the clocks (audio_out_poll) */
             if (fill_at) {
                 memset(buffer[filled % BUFFERS] + 2u * fill_at, 0, (FRAMES - fill_at) * 8u);
-                fill_at = 0;
+                stage_run(buffer[filled % BUFFERS], FRAMES);
+                fill_at = staged = 0;
                 ++filled;
             }
             state = OUT_DRAIN;
