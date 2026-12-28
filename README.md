@@ -24,7 +24,8 @@ Bluetooth host stack and decoders for LDAC, LHDC V5 (up to 192 kHz / 24-bit / 10
 | | |
 |---|---|
 | **Every popular hi-res codec** | LDAC, LHDC V5, aptX, aptX HD, AAC, SBC, Opus and Samsung SSC on one ESP32 |
-| **192 kHz / 24-bit** | LHDC V5 at 1000 kbps decodes in 3.2 ms per 5 ms frame on one core (64 %) |
+| **192 kHz / 24-bit** | LHDC V5 at 1000 kbps takes 27 % of one core, and 58 KB of heap stay free |
+| **Fast decoders** | Own decoder kernels for every codec, scheduled for the ESP32's pipeline, bit-identical to the original libraries |
 | **Original ESP32, no PSRAM** | 4 MB flash, 520 KB SRAM; a codec's memory is allocated only while it plays |
 | **Pure playback** | A2DP sink + AVRCP only: no BLE, no DSP, no sound effects; the decoder owns a whole core |
 | **Own Bluetooth host stack** | Talks to Espressif's controller over HCI; no Bluedroid or NimBLE |
@@ -82,24 +83,38 @@ The console runs at 921600 baud. Flashing keeps the NVS partition, so paired dev
 
 ## Performance
 
-Measured on an original ESP32 at 240 MHz (decoder on core 0, Bluetooth and I2S on core 1).
+Load of the decoder core (core 0, one of the two 240 MHz cores) in the complete firmware, and free heap while playing:
 
-| Stream | Decoder core load | Codec memory while playing |
-|---|---|---|
-| LHDC V5 192 kHz / 24-bit / 1000 kbps (bench, 300 frames of music) | 64 % (3.24 ms per 5 ms frame, worst 3.30 ms) | 50.5 KB decoder |
-| LHDC V5 192 kHz / 24-bit, live from a nubia phone | 46 – 51 % | 74.2 KB with the packet queue |
-| LHDC V5 96 kHz / 24-bit / 1000 kbps (bench) | 35 % | 26.9 KB decoder |
-| LDAC 96 kHz / 24-bit, live | 26 % | 42.7 KB with the packet queue |
-| SSC UHQ 96 kHz / 24-bit, live from a Galaxy S26 Ultra | 19 % | 52.0 KB with the packet queue |
-| AAC 44.1 kHz, live | – | 55.9 KB with the packet queue |
-| aptX / aptX HD 48 kHz, live | – | 20.0 / 12.7 KB |
+| Stream | First version | Now | Free heap |
+|---|---|---|---|
+| LHDC V5 192 kHz / 24-bit / 1000 kbps | 69 % | **27 %** | 40 → 58 KB |
+| LHDC V5 192 kHz / 24-bit / 500 kbps | 52 % | **21 %** | 40 → 58 KB |
+| LHDC V5 96 kHz / 24-bit / 1000 kbps | 38 % | **16 %** | 58 → 71 KB |
+| LHDC V5 48 kHz / 24-bit / 1000 kbps | 22 % | **11 %** | 65 → 78 KB |
+| LDAC 96 kHz / 990 kbps | 26 % | **8 %** | 71 → 78 KB |
+| LDAC 96 kHz / 330 kbps | 22 % | **6 %** | 71 → 78 KB |
+| SSC UHQ 96 kHz / 24-bit / 584 kbps | 40 % | **27 %** | 62 → 52 KB |
+| SSC 48 kHz / 24-bit / 192 kbps | 19 % | **14 %** | 62 → 52 KB |
+| aptX HD 48 kHz | 60 % | **32 %** | 94 → 96 KB |
+| aptX 48 kHz | 59 % | **32 %** | 94 → 96 KB |
+| AAC 48 kHz / 320 kbps | 19 % | **14 %** | 58 → 58 KB |
+| AAC 44.1 kHz / 256 kbps | 17 % | **12 %** | 58 → 58 KB |
+| SBC 48 kHz / 328 kbps | 11 % | **6 %** | 97 → 97 KB |
+| Opus 256 kbps, 10 ms frames | 43 % | **21 %** | 49 → 65 KB |
+| Opus 128 kbps, 20 ms frames | 25 % | **12 %** | 47 → 62 KB |
 
-Live streams in the table ran with 0 underruns and 0 dropped packets. All codec memory is returned when a stream
-closes; the heap is the same after any number of codec switches.
+Measured with recorded streams that a test build of this firmware plays from flash in real time, with the Bluetooth
+stack, packet queue, PCM ring and I2S output running, but without radio traffic. All streams ran without underruns. The
+load moves by about 1 - 3 points with the place the linker gives code and tables, because everything runs from flash.
 
-The LHDC V5 decoder is an optimized build of [LHDC-V5-Decoder](https://github.com/WillyBilly06/LHDC-V5-Decoder):
-its output is bit-identical to that decoder, 14 % faster on the ESP32, and 1.9 KB smaller. See
-[docs/lhdc-v5.md](docs/lhdc-v5.md).
+**Same sound:** the PCM of every decoder is bit-identical to the first version, which used the bundled libraries. This
+was compared on the ESP32 with all sample rates, bit depths and bitrates, music, sweeps, tones and noise, and on a PC
+with damaged packets. No codec code is in IRAM, and a codec's memory is returned when its stream closes.
+
+**Memory:** SSC is the only codec that needs more RAM than before (11 KB). Two tables that it reads all the time are
+copied to RAM while it plays; with one of them in flash, the 96 kHz load reached 47 %.
+
+How the LHDC V5 decoder works: [docs/lhdc-v5.md](docs/lhdc-v5.md).
 
 ## Using it with a Windows PC
 
@@ -138,10 +153,13 @@ The firmware design is described in [native_bt/pure_sink/README.md](native_bt/pu
 native_bt/pure_sink/          the speaker firmware (A2DP sink + AVRCP + I2S)
 native_bt/src, include/       Bluetooth host stack: HCI, L2CAP, GAP, SDP, AVDTP/A2DP, AVCTP/AVRCP, security
 native_bt/codecs/             codec adapters and the shared codec worker
-  lhdcv5/fast/                optimized LHDC V5 decoder
+  lhdcv5/fast/, ldac/fast/    LHDC V5 and LDAC decoders
+  aptx/fast/, aac/fast/, sbc/fast/   fast versions of libfreeaptx, Helix AAC and the SBC decoder
+  opus/celt/, opus/opus_dec.c        Opus CELT decoder and frame layer (SILK comes from the Opus library)
   ssc/decoder/                Samsung SSC decoder
+  tools/                      generators of the tables and assembly loops
 native_bt/esp32_probe/components/   ESP-IDF components that build the stack and codecs
-esp-idf/                      Espressif ESP-IDF v6.1, with the third-party decoder libraries under
+esp-idf/                      Espressif ESP-IDF v6.1, with the original decoder libraries under
                               components/bt/host/bluedroid/external (Helix AAC, LDAC, libfreeaptx, Opus)
 bt_audio_sink/main/dsp/       fixed-point helpers the stack's audio module compiles
 docs/                         LHDC V5 notes, Windows PC guide
@@ -166,9 +184,8 @@ iPhones send SBC or AAC only. AAC at 44.1 kHz is the best an iPhone can do over 
 <details>
 <summary><b>Can the decoders run on both cores?</b></summary>
 
-The LHDC V5 decoder can decode the two channels on both cores (`LHDC_DEC_DUAL_CORE=1`): 192 kHz frames then take
-2.3 ms instead of 3.2 ms, at the cost of 21 KB more RAM and ~1.5 ms per frame of work on the Bluetooth core. The
-default build uses one core, which has plenty of headroom.
+They do not need to. One core does all the decoding and stays more than 60 % free with every codec; the other one
+runs Bluetooth and I2S.
 </details>
 
 <details>

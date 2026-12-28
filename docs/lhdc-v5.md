@@ -1,49 +1,41 @@
 # LHDC V5 on the ESP32
 
-The decoder in [`native_bt/codecs/lhdcv5/fast`](../native_bt/codecs/lhdcv5/fast) is an optimized build of
-[LHDC-V5-Decoder](https://github.com/WillyBilly06/LHDC-V5-Decoder). Its output is **bit-identical** to that decoder:
-the full PCM output of every test stream hashes the same.
+The decoder in [`native_bt/codecs/lhdcv5/fast`](../native_bt/codecs/lhdcv5/fast) is the one of
+[LHDC-V5-Decoder](https://github.com/WillyBilly06/LHDC-V5-Decoder), with this firmware's output level. Its PCM is
+**bit-identical** to the first version of this firmware: compared on the ESP32 with 144 streams of all sample rates,
+bit depths and bitrates, plus sweeps, tones and noise, and on a PC with damaged packets.
 
 ## Measured on the ESP32
 
-Original ESP32 at 240 MHz, one core, 1000 kbps streams from the LHDC V5 test encoder (5 ms frames):
+Original ESP32 at 240 MHz, one core, music-like signal, 5 ms frames, decoder alone:
 
-| Stream | Before | After | Decoder RAM |
+| Stream | First version | Now | Decoder RAM |
 |---|---|---|---|
-| 192 kHz / 24-bit, music | 3.77 ms (75 % of a core) | **3.24 ms (64 %)**, worst frame 3.30 ms | 52.4 → 50.5 KB |
-| 192 kHz / 24-bit, full-band noise | 3.70 ms | 3.15 ms | 50.5 KB |
-| 96 kHz / 24-bit, music | 2.08 ms | 1.79 ms | 26.9 KB |
-| 48 kHz / 24-bit, music | 1.16 ms | 1.08 ms | 20.0 KB |
+| 192 kHz / 24-bit / 1000 kbps | 64 % of a core | **24.5 %** | 50.6 → 27.3 KB |
+| 192 kHz / 24-bit / 500 kbps | 47 % | 18 % | 50.6 → 27.3 KB |
+| 96 kHz / 24-bit / 1000 kbps | 35 % | 14 % | 27.1 → 14.3 KB |
+| 48 kHz / 24-bit / 1000 kbps | 21 % | 9.5 % | 20.2 → 7.8 KB |
 
-Live from a nubia phone at 192 kHz / 24-bit, the decoder core runs at 46–51 % with 0 underruns.
+In the complete firmware, with the packet queue, the copy to the PCM ring and the I2S output, 192 kHz / 1000 kbps
+takes 27 % of the decoder core.
 
-## What changed
+## How it works
 
-* **Entropy decoder** (the largest stage): the range coder and adaptive model state are kept in registers. Each
-  symbol's frequency and rescale threshold share one word, and the window-fill and sliding phases are separate loops.
-  Pass 2 is decoded ahead in 64-symbol chunks into a ring that also records the coder position before each symbol, so
-  the Rice inverse reads an array and the mantissa-plane offset is read back from the record.
-* **Mantissa plane**: read through a 32-bit bit window refilled a byte at a time (about 25 % faster).
-* **Dequantization, coefficient reversal and SNS shaping** are one pass instead of three (same float operations).
-* A peak scan whose result was never read is gone (25k cycles per channel).
-* The unused pass-2 symbol buffer is gone (1.9 KB at 192 kHz).
+* **Range decoder:** the adaptive model lives in registers. The three frequencies share one word and their distances to
+  the rescale limits another one, so one test finds out when the model has to be scaled again. The symbol that leaves
+  the model's window is read back from the output; there is no history buffer.
+* **Mantissa plane, dequantization and band gain** are one pass over the coefficients.
+* **Transform:** an N/4-point complex FFT (radix 2 and 3 x 5) between two rotations, in place. The synthesis window is
+  mostly 0 or 1, so only its slopes are multiplied, and only the part of the last frame that is not zero is kept.
+* **Loops for the LX6:** the inner loops exist in C (`lhdc_kernels.c`) and in assembly scheduled for the pipeline of the
+  original ESP32 (`lhdc_loops_lx6.S`, `lhdc_fft_lx6.S`), with the same output.
+* **Everything runs from flash.** Nothing is in IRAM. A cache miss costs about 490 cycles, so the loops are small, lie
+  next to each other, and the tables of the transform are copied to RAM while a stream is open.
 
 ## Memory
 
-Nothing is allocated until an LHDC stream opens. All buffers, tables and caches are freed when it closes; the heap is
-the same after any number of open/close cycles. At 192 kHz the decoder uses 50.5 KB in 11 blocks, the largest
-7.8 KB, so it fits a fragmented heap.
+Nothing is allocated until an LHDC stream opens, and everything is freed when it closes; the heap is the same after any
+number of open/close cycles. Each stage reads one work area and writes another one, so symbols, spectrum, FFT, time
+signals and PCM share three areas. The largest block has 7.7 KB, so it fits a fragmented heap.
 
-## Dual-core option
-
-Build with `LHDC_DEC_DUAL_CORE=1` to decode the right channel on the other core:
-
-| | One core (default) | Both cores |
-|---|---|---|
-| 192 kHz frame time | 3.24 ms | 2.26 ms |
-| Decoder RAM at 192 kHz | 50.5 KB | 71.8 KB |
-| Work on the Bluetooth core | none | ~1.5 ms per frame |
-
-Each core gets its own scratch buffers, and the worker task is pinned to the core the caller is not on, so the output
-is identical in both modes. The worker and its buffers are deleted when the stream closes. The default build uses one
-core: core 0 belongs to the decoder, and 64 % leaves plenty of headroom.
+One core is enough: the option to decode the two channels on both cores is gone.
