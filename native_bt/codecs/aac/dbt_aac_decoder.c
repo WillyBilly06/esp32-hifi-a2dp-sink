@@ -11,7 +11,6 @@ _Static_assert(AAC_MAX_NCHANS==2,"The native PCM workspace requires exactly two-
 extern int dbt_helix_channel_guard(void);
 extern int dbt_helix_spectral_guard(void);
 extern int dbt_helix_element_guard(void);
-extern int dbt_helix_huffman_guard(void);
 
 typedef struct {
     HAACDecoder codec;
@@ -63,13 +62,13 @@ static dbt_result_t reset_decoder(dbt_codec_decoder_t *d){
 static dbt_result_t open_decoder(dbt_codec_decoder_t *d){
     dbt_codec_config_t checked;
     if(dbt_helix_channel_guard()!=1 || dbt_helix_spectral_guard()!=1 ||
-       dbt_helix_element_guard()!=1 || dbt_helix_huffman_guard()!=1 || dbt_aac_configure(d->config.cie,d->config.cie_size,&checked)!=DBT_OK ||
+       dbt_helix_element_guard()!=1 || dbt_aac_configure(d->config.cie,d->config.cie_size,&checked)!=DBT_OK ||
        checked.rate!=d->config.rate || checked.channels!=d->config.channels ||
        d->config.samples!=1024 || d->config.sample_bytes!=2)return DBT_INVALID;
     uint32_t work=align8(sizeof(AACDecInfo))+align8(sizeof(PSInfoBase));
     /* The codec can discover a mismatched channel layout before returning an
      * error. Its documented output bound is two channels even for mono CIE. */
-    uint32_t bytes=align8(sizeof(aac_state_t))+work+4096u+768u*d->config.channels+4u;
+    uint32_t bytes=align8(sizeof(aac_state_t))+work+4096u+768u*d->config.channels+8u;
     aac_state_t *s=(aac_state_t *)dbt_codec_allocate(d,bytes);if(!s)return DBT_NO_SPACE;
     zero(s,bytes);d->state=s;s->workspace_bytes=work;s->codec=AACInitDecoderPre(workspace(s),(int)work);
     if(!s->codec)return DBT_INVALID;
@@ -89,7 +88,7 @@ static dbt_result_t resume(dbt_codec_decoder_t *d,uint32_t now){
         uint8_t *input=raw(s);
         dbt_result_t result=dbt_aac_latm_copy(s->batch,s->batch_size,unit,input,(uint16_t)(768u*d->config.channels));
         if(result!=DBT_OK)return batch_finish(d,result);
-        for(unsigned n=0;n<4;++n)input[unit.size+n]=0;
+        for(unsigned n=0;n<8;++n)input[unit.size+n]=0; /* a zero word after the last one, for the bit reader */
         unsigned char *cursor=input;int left=unit.size;
         if(AACDecode(s->codec,&cursor,&left,pcm(s))!=ERR_AAC_NONE || left)return batch_finish(d,DBT_INVALID);
         AACFrameInfo info;AACGetLastFrameInfo(s->codec,&info);

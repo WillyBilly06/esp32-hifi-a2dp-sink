@@ -10,7 +10,6 @@ PINS = {
     "aacdec.c": "f3260aeca52c91675761b8dccf2ec83cf42f8cc07ef47da10676ec1aa66ea5d6",
     "noiseless.c": "605d533560e577a2e3c68e0957808a92904ca48127a093f203cfe63014761203",
     "decelmnt.c": "7f8703a2442629f7a798ebc5afb7037011d98c04129bfcd5110ff81621534d7b",
-    "huffman.c": "a740d7a42d414a707c8268d902c01b2c219a91c785e15a477806a733a0625e4c",
 }
 
 def replace_once(text, before, after):
@@ -54,6 +53,18 @@ def guard_noiseless(text):
     return 0;
 }
 """)
+    # Gain control is not part of AAC-LC: its bits are read, but not stored (maxBand 3 would write behind the arrays).
+    text = replace_function(text, "static void DecodeGainControlInfo(", """static void DecodeGainControlInfo(BitStreamInfo *bsi, int winSequence, GainControlInfo *gi)
+{
+    int bands = GetBits(bsi, 2);
+    gi->maxBand = bands;
+    while(bands-- > 0)for(int window = 0; window < (int)gainBits[winSequence][0]; ++window)
+        for(int n = GetBits(bsi, 3); n > 0; --n) {
+            GetBits(bsi, 4);
+            GetBits(bsi, (int)gainBits[winSequence][window ? 2 : 1]);
+        }
+}
+""")
     text = replace_once(text, "static void DecodeTNSInfo(", "static int DecodeTNSInfo(")
     for indent in ("\t\t\t\t", "\t\t\t"):
         needle = "\n" + indent + "if (*filtOrder) {"
@@ -84,16 +95,6 @@ def guard_elements(text):
     text = text.replace("GetBits(", "dbt_helix_read_bits(").replace("AdvanceBitstream(", "dbt_helix_advance_bits(").replace("ByteAlignBitstream(", "dbt_helix_byte_align(")
     return text + "\nint dbt_helix_element_guard(void) { return 1; }\n"
 
-def guard_huffman(text):
-    text = replace_once(text, '#include "coder.h"', '#include "coder.h"\n#include "helix_internal_guards.h"')
-    needle = "\t\t\twhile (GetBits(bsi, 1) == 1)\n\t\t\t\tn++;"
-    if text.count(needle) != 2:
-        raise RuntimeError("Unexpected Helix escape sites")
-    replacement = "\t\t\twhile (GetBits(bsi, 1) == 1) {\n\t\t\t\tif (++n > 30) {bsi->cachedBits=-(bsi->nBytes*8+1);return;}\n\t\t\t}"
-    text = text.replace(needle, replacement)
-    text = text.replace("GetBits(", "dbt_helix_read_bits(").replace("AdvanceBitstream(", "dbt_helix_advance_bits(")
-    return text + "\nint dbt_helix_huffman_guard(void) { return 1; }\n"
-
 def generate(source, output):
     if source.name != "aacdec.c":
         raise RuntimeError("Unreviewed Helix AAC source: " + source.name)
@@ -108,9 +109,13 @@ def generate(source, output):
     replacements = {
         '#include "aaccommon.h"':
             '#include "aaccommon.h"\n#ifdef AAC_ENABLE_SBR\n#error "Native AAC-LC requires SBR disabled"\n#endif\n'
-            '_Static_assert(AAC_MAX_NCHANS == 2, "Native AAC PCM workspace requires two-channel bounds");',
+            '_Static_assert(AAC_MAX_NCHANS == 2, "Native AAC PCM workspace requires two-channel bounds");\n'
+            'int aac_synthesis(AACDecInfo *info, int channels, int first, short *pcm);',
         "if (baseChan + elementChans > AAC_MAX_NCHANS)":
             "if (baseChan + elementChans > AAC_MAX_NCHANS || baseChan + elementChans > aacDecInfo->nChans)",
+        # one stage of the transform after the other for all channels, see fast/aac_synth.c
+        "\t\t\tif (IMDCT(aacDecInfo, ch, baseChan + ch, outbuf))\n\t\t\t\treturn ERR_AAC_IMDCT;\n      PROFILE_END();\n\t\t}\n":
+            "      PROFILE_END();\n\t\t}\n\t\tif (aac_synthesis(aacDecInfo, elementChans, baseChan, outbuf))\n\t\t\treturn ERR_AAC_IMDCT;\n",
         "\t/* byte align after each raw_data_block */":
             "\t/* Require exactly the configured channel layout before reporting success. */\n"
             "\tif (baseChan != aacDecInfo->nChans)\n\t\treturn ERR_AAC_NCHANS_TOO_HIGH;\n\n"
@@ -121,8 +126,7 @@ def generate(source, output):
     text += "\n/* Link-time proof that the native adapter uses the guarded unit. */\nint dbt_helix_channel_guard(void) { return 1; }\n"
     generated = {"aacdec_guarded.c": text,
                  "noiseless_guarded.c": guard_noiseless(sources["noiseless.c"][1].decode("utf-8")),
-                 "decelmnt_guarded.c": guard_elements(sources["decelmnt.c"][1].decode("utf-8")),
-                 "huffman_guarded.c": guard_huffman(sources["huffman.c"][1].decode("utf-8"))}
+                 "decelmnt_guarded.c": guard_elements(sources["decelmnt.c"][1].decode("utf-8"))}
     output.mkdir(parents=True, exist_ok=True)
     hashes = {}
     for name, value in generated.items():
@@ -135,7 +139,7 @@ def generate(source, output):
               "raw_source_sha256": hashlib.sha256(sources["aacdec.c"][0]).hexdigest(),
               "generated_sha256": hashes["aacdec_guarded.c"], "guard_sites": 2,
               "source_pins": PINS, "generated_units": hashes,
-              "side_information_guards": ["ICS bands/groups", "positive bounded sections", "TNS order/coefficient capacity", "pulse table/positions", "common-window mask end", "sticky checked bit reads", "bounded positive-int spectral escapes"]}
+              "side_information_guards": ["ICS bands/groups", "positive bounded sections", "TNS order/coefficient capacity", "pulse table/positions", "common-window mask end", "sticky checked bit reads"]}
     (output / "aac_port.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
